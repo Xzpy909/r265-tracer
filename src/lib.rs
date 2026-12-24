@@ -1,0 +1,181 @@
+//! H.265 (HEVC) video decoder in pure Rust, without dependencies or unsafe
+//! code.
+//!
+//! ```no_run
+//! let stream = std::fs::read("video.hevc").unwrap();
+//! let mut decoder = r265_tracer::Decoder::new(r265_tracer::Options::default());
+//! for nal in r265_tracer::split_annex_b(&stream) {
+//!     if let Err(error) = decoder.push_nal(nal) {
+//!         eprintln!("{error}");
+//!     }
+//!     while let Some(frame) = decoder.next_frame() {
+//!         println!("{} x {}, POC {}", frame.width, frame.height, frame.poc);
+//!     }
+//! }
+//! decoder.flush();
+//! while let Some(frame) = decoder.next_frame() {
+//!     println!("{} x {}, POC {}", frame.width, frame.height, frame.poc);
+//! }
+//! ```
+//!
+//! The decoder takes NAL units in decoding order and returns pictures in
+//! output order. It knows nothing about container formats.
+
+mod bits;
+mod cabac;
+mod ctu;
+mod deblock;
+mod decoder;
+mod error;
+mod hash;
+mod inter;
+mod intra;
+mod motion;
+mod params;
+mod picture;
+mod residual;
+mod sao;
+mod slice;
+#[cfg(test)]
+mod stress;
+mod transform;
+
+pub use bits::split_annex_b;
+pub use decoder::Decoder;
+pub use error::{Error, Result};
+
+/// Settings for a [`Decoder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Options {
+    /// Largest number of pixels in a picture, by default 2^26 (67 megapixels).
+    ///
+    /// The size stands in the stream header, so a tiny damaged stream can ask
+    /// for a lot of memory. The decoder may keep 17 pictures.
+    pub max_pixels: usize,
+    /// Compare pictures with the hashes in the stream, if it has any. The
+    /// result is in [`Frame::hash`]. Off by default because it takes time.
+    pub verify_hashes: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { max_pixels: 1 << 26, verify_hashes: false }
+    }
+}
+
+/// How the chroma planes relate to the luma plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromaFormat {
+    /// No chroma planes.
+    Monochrome,
+    /// Half width and half height.
+    Yuv420,
+    /// Half width.
+    Yuv422,
+    /// Full size.
+    Yuv444,
+}
+
+impl ChromaFormat {
+    /// Number of planes including luma.
+    pub fn planes(self) -> usize {
+        match self {
+            ChromaFormat::Monochrome => 1,
+            _ => 3,
+        }
+    }
+
+    /// Horizontal and vertical chroma subsampling factors.
+    pub fn subsampling(self) -> (usize, usize) {
+        match self {
+            ChromaFormat::Yuv420 => (2, 2),
+            ChromaFormat::Yuv422 => (2, 1),
+            ChromaFormat::Monochrome | ChromaFormat::Yuv444 => (1, 1),
+        }
+    }
+}
+
+/// Colour description by the code points of ITU-T H.273 (CICP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorInfo {
+    /// Colour primaries: 1 is BT.709, 9 is BT.2020, 2 is unspecified.
+    pub primaries: u16,
+    /// Transfer characteristics: 1 is BT.709, 16 is PQ, 18 is HLG.
+    pub transfer: u16,
+    /// Matrix coefficients: 1 is BT.709, 5 and 6 are BT.601, 9 is BT.2020.
+    pub matrix: u16,
+    /// Whether samples use the full value range.
+    pub full_range: bool,
+}
+
+impl ColorInfo {
+    pub(crate) const UNSPECIFIED: ColorInfo =
+        ColorInfo { primaries: 2, transfer: 2, matrix: 2, full_range: false };
+}
+
+/// One plane of samples, stored without padding between rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plane {
+    /// Samples per row.
+    pub width: usize,
+    /// Number of rows.
+    pub height: usize,
+    /// The samples, row by row.
+    pub data: Vec<u16>,
+}
+
+impl Plane {
+    pub(crate) fn new(width: usize, height: usize) -> Plane {
+        Plane { width, height, data: vec![0; width * height] }
+    }
+
+    fn crop(&self, x: usize, y: usize, width: usize, height: usize) -> Plane {
+        let mut data = Vec::with_capacity(width * height);
+        for row in y..y + height {
+            data.extend_from_slice(&self.data[row * self.width + x..][..width]);
+        }
+        Plane { width, height, data }
+    }
+}
+
+/// Result of comparing a picture with its hash in the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashCheck {
+    /// The stream has no hash, or [`Options::verify_hashes`] is off.
+    None,
+    /// The picture is what the encoder intended.
+    Match,
+    /// The picture differs.
+    Mismatch,
+}
+
+/// A decoded picture, cropped to its conformance window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Frame {
+    /// Width of the luma plane.
+    pub width: usize,
+    /// Height of the luma plane.
+    pub height: usize,
+    /// Layout of the chroma planes.
+    pub chroma: ChromaFormat,
+    /// Bits per luma sample.
+    pub bit_depth_luma: u32,
+    /// Bits per chroma sample.
+    pub bit_depth_chroma: u32,
+    /// Y, then Cb and Cr unless the picture is monochrome.
+    pub planes: Vec<Plane>,
+    /// Picture order count: the position in output order, counted from the
+    /// last key frame that restarts it.
+    pub poc: i32,
+    /// Parts of the picture, or of the pictures it was predicted from, were
+    /// missing or damaged.
+    pub damaged: bool,
+    /// Comparison with the hash in the stream.
+    pub hash: HashCheck,
+    /// Colour description from the stream, if it has one.
+    pub color: Option<ColorInfo>,
+    /// Position of 4:2:0 chroma samples (`chroma_sample_loc_type`, 0 to 5).
+    pub chroma_location: u8,
+}
