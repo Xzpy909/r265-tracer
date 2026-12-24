@@ -73,9 +73,10 @@ layer is decoded.
 
 `Options::threads` lets several threads work, each on a different picture. The
 frames are the same, but come a few pictures later. On four cores of a 2.1 GHz
-server, 1080p streams run at about 90 to 120 frames per second, and at 30 to 50 with
-one thread. The [milestones](https://github.com/Xzpy909/r265-tracer/milestones) show what
-comes next.
+server, 1080p streams run at about 90 to 120 frames per second, and at 30 to
+50 with one thread. Each thread takes about as much memory as two pictures. If
+a program only has to run on newer x86 processors, `RUSTFLAGS="-C
+target-cpu=x86-64-v3"` makes it about 10% faster.
 
 ## Tests
 
