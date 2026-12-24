@@ -2,7 +2,7 @@
 //! damaged streams to the decoder. See `tools/make_samples.py` for the origin
 //! of the files.
 
-use r265_tracer::{split_annex_b, Decoder, Frame, HashCheck, Options};
+use r265_tracer::{split_annex_b, starts_key_frame, Decoder, Frame, HashCheck, Options};
 use std::path::Path;
 
 fn streams() -> Vec<(String, Vec<u8>)> {
@@ -175,6 +175,128 @@ fn large_pictures_are_refused() {
     assert!(decode(split_annex_b(&stream("b_frames")), &options).is_empty());
 }
 
+#[test]
+fn picture_without_its_first_slice_is_kept() {
+    let stream = stream("slices");
+    let nals = split_annex_b(&stream);
+    let complete = decode(nals.clone(), &verifying());
+    let lost = nals.iter().position(|n| nal_type(n) < 10 && n[2] >> 7 == 1).unwrap();
+    let rest = nals.iter().enumerate().filter(|(i, _)| *i != lost).map(|(_, n)| *n);
+    let frames = decode(rest, &verifying());
+    assert_eq!(frames.len(), complete.len());
+    assert!(frames[1].damaged);
+    assert!(frames.iter().all(|f| f.damaged || f.hash == HashCheck::Match));
+}
+
+/// Whatever gets lost, frames that are not marked must be right.
+#[test]
+fn losses_never_go_unnoticed() {
+    for name in ["b_frames", "low_delay_p", "slices", "open_gop", "weighted", "refresh"] {
+        let stream = stream(name);
+        let nals = split_annex_b(&stream);
+        for round in 0..60u64 {
+            let mut seed = round;
+            let mut lost = |nal: &[u8]| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                nal_type(nal) < 32 && (seed >> 33) % 100 < 1 + round / 2
+            };
+            let rest: Vec<_> = nals.iter().copied().filter(|n| !lost(n)).collect();
+            for f in decode(rest, &verifying()) {
+                assert!(f.damaged || f.hash == HashCheck::Match, "{name}, {round}, POC {}", f.poc);
+            }
+        }
+    }
+}
+
+/// An SEI message that promises right pictures from `distance` pictures on.
+fn recovery_point(distance: u32) -> Vec<u8> {
+    // se(v), then exact_match_flag, broken_link_flag and the alignment.
+    let code = 2 * distance;
+    let length = 32 - code.leading_zeros();
+    let bits = 2 * length - 1 + 3;
+    let value = (code << 3 | 0b101) << (32 - bits);
+    let size = bits.div_ceil(8) as usize;
+    [&[39 << 1, 1, 6, size as u8], &value.to_be_bytes()[..size], &[0x80]].concat()
+}
+
+#[test]
+fn decoding_starts_at_a_recovery_point() {
+    // The picture is refreshed column by column. Started in the middle, all
+    // samples are right from the 15th picture on.
+    const DISTANCE: u32 = 16;
+    let stream = stream("refresh");
+    let nals = split_annex_b(&stream);
+    let sets: Vec<_> = (0..nals.len()).filter(|&i| nal_type(nals[i]) == 32).collect();
+    let from = sets[1];
+    let slice = (from..nals.len()).find(|&i| nal_type(nals[i]) < 32).unwrap();
+    assert!(decode(nals[from..].to_vec(), &verifying()).is_empty());
+
+    let message = recovery_point(DISTANCE);
+    let mut with_message = nals[from..].to_vec();
+    with_message.insert(slice - from, &message);
+    let frames = decode(with_message, &verifying());
+    assert_eq!(frames.len(), nals[from..].iter().filter(|n| nal_type(n) < 32).count());
+    let first_poc = frames[0].poc;
+    for f in &frames {
+        assert_eq!(f.damaged, f.poc < first_poc + DISTANCE as i32, "POC {}", f.poc);
+        assert!(f.damaged || f.hash == HashCheck::Match, "POC {}", f.poc);
+    }
+
+    // Without the message there is no way to tell when the pictures are right.
+    let mut options = verifying();
+    options.start_anywhere = true;
+    let frames = decode(nals[from..].to_vec(), &options);
+    assert!(frames.iter().all(|f| f.damaged));
+    assert_eq!(frames.last().unwrap().hash, HashCheck::Match);
+}
+
+#[test]
+fn timestamps_follow_the_pictures() {
+    let stream = stream("b_frames");
+    let mut decoder = Decoder::new(Options::default());
+    let mut frames = Vec::new();
+    let mut number = 0;
+    for nal in split_annex_b(&stream) {
+        if nal_type(nal) < 32 {
+            decoder.set_timestamp(Some(number));
+            number += 1;
+        }
+        decoder.push_nal(nal).unwrap();
+        frames.extend(std::iter::from_fn(|| decoder.next_frame()));
+    }
+    decoder.flush();
+    frames.extend(std::iter::from_fn(|| decoder.next_frame()));
+    // Timestamps here count in decoding order, frames come in output order.
+    let mut times: Vec<_> = frames.iter().map(|f| f.timestamp.unwrap()).collect();
+    assert!(!times.windows(2).all(|t| t[0] < t[1]));
+    times.sort();
+    assert!(times.into_iter().eq(0..number));
+    assert!(frames[0].key && frames[1..].iter().all(|f| !f.key));
+}
+
+#[test]
+fn seeking_with_reset() {
+    let stream = stream("open_gop");
+    let nals = split_annex_b(&stream);
+    let complete = decode(nals.clone(), &Options::default());
+    let mut decoder = Decoder::new(Options::default());
+    for nal in &nals[..nals.len() / 2] {
+        decoder.push_nal(nal).unwrap();
+    }
+    decoder.reset();
+    assert!(decoder.next_frame().is_none());
+    // Parameter sets are still known, so the key frame itself is enough.
+    let key = nals.iter().rposition(|n| starts_key_frame(n)).unwrap();
+    for nal in &nals[key..] {
+        decoder.push_nal(nal).unwrap();
+    }
+    decoder.flush();
+    let frames: Vec<_> = std::iter::from_fn(|| decoder.next_frame()).collect();
+    assert!(!frames.is_empty() && frames[0].key && frames.iter().all(|f| !f.damaged));
+    let tail = &complete[complete.len() - frames.len()..];
+    assert!(frames.iter().zip(tail).all(|(a, b)| a.planes == b.planes));
+}
+
 /// Damaged input may decode to garbage or fail, but must not panic. Debug
 /// builds also catch arithmetic overflow here.
 ///
@@ -184,6 +306,7 @@ fn damaged_streams_do_not_panic() {
     let rounds: u64 = std::env::var("FUZZ_ROUNDS").map_or(12, |v| v.parse().expect("FUZZ_ROUNDS"));
     let mut options = Options::default();
     options.max_pixels = 1 << 17;
+    options.start_anywhere = true;
     let inputs = streams();
     let run = |(name, original): &(String, Vec<u8>)| {
         for round in 0..rounds {

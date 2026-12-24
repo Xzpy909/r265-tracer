@@ -31,6 +31,9 @@ X265 = {
     "amp_rect": (MOTION, 8, "yuv420p", "rect=1:amp=1:ctu=64:max-merge=5:bframes=3:keyint=50"),
     "slices": (MOTION, 5, "yuv420p", "slices=3:ctu=16:min-cu-size=8:bframes=0:keyint=50"),
     "lossless": (MOTION, 3, "yuv420p", "lossless=1:bframes=0:keyint=50"),
+    # With filters or temporal motion vectors, x265's refresh is not exact.
+    "refresh": (MOTION, 40, "yuv420p", "intra-refresh=1:keyint=12:bframes=0:ref=1:"
+                "no-temporal-mvp=1:no-deblock=1:no-sao=1"),
     "yuv444": (ZOOM, 5, "yuv444p", "bframes=2:keyint=50"),
 }
 

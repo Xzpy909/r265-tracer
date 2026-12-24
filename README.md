@@ -17,8 +17,17 @@ decoder.flush();
 ```
 
 The decoder takes NAL units in decoding order and returns frames in output
-order, as planes of 16-bit samples. An error concerns one NAL unit; decoding
-goes on with the next one, and frames that suffered have `damaged` set.
+order, as planes of 16-bit samples.
+
+For video players:
+
+- An error concerns one NAL unit; decoding goes on with the next one. Lost
+  parts are filled from the nearest picture, and every frame that suffers from
+  a loss has `damaged` set. Bit errors that still give a valid stream can only
+  be noticed with `Options::verify_hashes`, if the stream has hashes.
+- `set_timestamp` attaches a timestamp to a picture, which its frame brings
+  back in output order.
+- To seek, call `reset` and go on with a key frame (`starts_key_frame`).
 
 To try it on a raw stream:
 
@@ -31,11 +40,11 @@ To try it on a raw stream:
 | Input | raw H.265 streams (Annex B) or single NAL units |
 | Profiles | Main, Main 10 and Main Still Picture: 8 and 10 bits, 4:2:0 |
 | Beyond that | 12 bits, 4:0:0, 4:2:2 and 4:4:4 work as long as a stream uses none of the additional coding tools of the range extensions |
-| Start | at any key frame (IDR, BLA or CRA) |
+| Start | at any key frame (IDR, BLA or CRA) or recovery point, or anywhere with `Options::start_anywhere` |
 
-Not supported yet: MP4 and MKV files, the range extension coding tools,
-streams without key frames, and screen content coding. Of scalable and
-multiview streams only the base layer is decoded.
+Not supported yet: MP4 and MKV files, the range extension coding tools and
+screen content coding. Of scalable and multiview streams only the base layer is
+decoded.
 
 The code is not optimized yet and uses one thread. The
 [milestones](https://github.com/Xzpy909/r265-tracer/milestones) show what
