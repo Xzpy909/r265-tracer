@@ -1,7 +1,7 @@
 //! Decoding of one picture after its headers, and the threads for that.
 
 use crate::ctu::{Carry, SliceDecoder};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::hash::PictureHash;
 use crate::params::{CtbLayout, Pps, Sps};
 use crate::picture::{Picture, NOT_DECODED};
@@ -10,6 +10,7 @@ use crate::slice::SliceHeader;
 use crate::{deblock, sao, HashCheck};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -154,7 +155,8 @@ impl Work {
         Work { number, sps, pps, layout, picture, carry: None, finisher }
     }
 
-    pub fn decode_slice(&mut self, slice: Slice) -> Result<()> {
+    /// Decodes a slice, but gives up as soon as `cancelled` is set.
+    pub fn decode_slice(&mut self, slice: Slice, cancelled: &AtomicBool) -> Result<()> {
         let Slice { header, refs, data } = slice;
         if !header.dependent {
             // If this slice fails, dependent ones must not continue the last.
@@ -162,7 +164,13 @@ impl Work {
         }
         self.picture.slices.push(header.clone());
         let Work { sps, pps, layout, picture, finisher, .. } = self;
-        let mut row_done = |pic: &mut Picture| finisher.advance(pic, sps, pps, layout, false);
+        let mut row_done = |pic: &mut Picture| {
+            finisher.advance(pic, sps, pps, layout, false);
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(Error::Invalid("cancelled"));
+            }
+            Ok(())
+        };
         let carry = SliceDecoder::decode(
             sps,
             pps,
@@ -221,6 +229,8 @@ pub(crate) struct Pool {
     pending: VecDeque<Arc<RefPicture>>,
     /// Largest number of them.
     limit: usize,
+    /// Set if nobody wants the pictures any more that are pending now.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Pool {
@@ -242,7 +252,19 @@ impl Pool {
             let _ = std::thread::Builder::new().name("r265-tracer".into()).spawn(work);
         }
         // Two pictures in reserve keep the threads busy.
-        Pool { jobs, pending: VecDeque::new(), limit: threads + 2 }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        Pool { jobs, pending: VecDeque::new(), limit: threads + 2, cancelled }
+    }
+
+    /// Stops the work on all pictures so far. They remain incomplete.
+    pub fn cancel(&mut self) {
+        let next = Arc::new(AtomicBool::new(false));
+        std::mem::replace(&mut self.cancelled, next).store(true, Ordering::Relaxed);
+    }
+
+    /// Tells whether pictures that are handed over now have been cancelled.
+    pub fn cancelled(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
     }
 
     /// Has a picture decoded. Waits if too many are pending.
@@ -260,6 +282,12 @@ impl Pool {
         if let Err(job) = self.jobs.send(job) {
             job.0();
         }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 

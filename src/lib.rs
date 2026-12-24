@@ -72,7 +72,7 @@ pub struct Options {
     pub start_anywhere: bool,
     /// Number of threads that decode, each a different picture. 1 is the
     /// default and means that the decoder works in the thread that calls it.
-    /// 0 stands for one thread per processor core.
+    /// 0 stands for one thread per processor core, but at most 8.
     ///
     /// With several threads, pictures come out of [`Decoder::next_frame`]
     /// later, by up to two more pictures than there are threads, and [`Decoder::push_nal`] does not report

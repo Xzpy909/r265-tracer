@@ -117,7 +117,8 @@ pub(crate) struct SliceDecoder<'a> {
 
 impl<'a> SliceDecoder<'a> {
     /// Decodes one slice segment. `data` is its unescaped payload. `row_done`
-    /// is called when a CTB on the right edge of the picture is complete.
+    /// is called when a CTB on the right edge of the picture is complete;
+    /// decoding stops if that fails.
     #[allow(clippy::too_many_arguments)]
     pub fn decode(
         sps: &'a Sps,
@@ -128,7 +129,7 @@ impl<'a> SliceDecoder<'a> {
         pic: &'a mut Picture,
         data: &'a [u8],
         carry: Option<Carry>,
-        row_done: &mut dyn FnMut(&mut Picture),
+        row_done: &mut dyn FnMut(&mut Picture) -> Result<()>,
     ) -> Result<Carry> {
         let cabac = Cabac::new(data, header.data_offset);
         let mut decoder = Self::new(sps, pps, layout, header, refs, pic, cabac, carry)?;
@@ -183,7 +184,10 @@ impl<'a> SliceDecoder<'a> {
     }
 
     /// slice_segment_data()
-    pub fn slice_data(&mut self, row_done: &mut dyn FnMut(&mut Picture)) -> Result<Carry> {
+    pub fn slice_data(
+        &mut self,
+        row_done: &mut dyn FnMut(&mut Picture) -> Result<()>,
+    ) -> Result<Carry> {
         let first_ts = self.layout.rs_to_ts[self.header.segment_addr] as usize;
         let width = self.pic.width_in_ctbs;
         let slice_index = self.pic.slices.len() as u32 - 1;
@@ -231,7 +235,7 @@ impl<'a> SliceDecoder<'a> {
                 self.pic.wavefront_contexts = Some(Box::new(self.ctx));
             }
             if rx + 1 == width {
-                row_done(self.pic);
+                row_done(self.pic)?;
             }
             ts += 1;
             if end_of_segment {
