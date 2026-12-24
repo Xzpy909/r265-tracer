@@ -39,11 +39,12 @@ To try it on a raw stream:
 | --- | --- |
 | Input | raw H.265 streams (Annex B) or single NAL units |
 | Profiles | Main, Main 10 and Main Still Picture: 8 and 10 bits, 4:2:0 |
-| Beyond that | 12 bits, 4:0:0, 4:2:2 and 4:4:4 work as long as a stream uses none of the additional coding tools of the range extensions |
+| Range extensions | 4:0:0, 4:2:0, 4:2:2 and 4:4:4 with 8 to 12 bits and all coding tools |
+| Metadata | colour description, HDR10 mastering display and light levels, HLG signalling |
 | Start | at any key frame (IDR, BLA or CRA) or recovery point, or anywhere with `Options::start_anywhere` |
 
-Not supported yet: MP4 and MKV files, the range extension coding tools and
-screen content coding. Of scalable and multiview streams only the base layer is
+Not supported yet: MP4 and MKV files, more than 12 bits per sample and screen
+content coding. Of scalable and multiview streams only the base layer is
 decoded.
 
 The code is not optimized yet and uses one thread. The
@@ -56,9 +57,9 @@ comes next.
 and libde265, and feeds damaged streams to the decoder. `FUZZ_ROUNDS=5000
 cargo test --release damaged` runs more of the latter.
 
-`python3 tests/tools/conformance.py <directory>` downloads 146 of the public
-conformance streams for version 1 of the standard and compares every frame.
-All of them match.
+`python3 tests/tools/conformance.py <directory>` downloads 178 of the public
+conformance streams, 32 of them for the range extensions, and compares every
+frame. All of them match.
 
 Encoders use only part of H.265, so `src/stress.rs` also generates random
 streams. `tests/tools/make_samples.py` documents how the files in `tests/data`

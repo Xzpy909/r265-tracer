@@ -1,8 +1,8 @@
-"""Checks the decoder with the public HEVC conformance streams (version 1).
+"""Checks the decoder with the public HEVC conformance streams.
 
 Usage: conformance.py <directory for the streams>
 
-Downloads the streams on first use, about 60 MB, from the public test files of
+Downloads the streams on first use, about 120 MB, from the public test files of
 ChromiumOS, which also has the MD5 of every frame. Compares each frame that
 `cargo run --release --example h265dec` writes with those. The streams are not
 part of this repository.
@@ -23,7 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 DECODER = ROOT / "target/release/examples/h265dec"
 BUCKET = "https://storage.googleapis.com/chromiumos-test-assets-public"
 PREFIX = "tast/cros/video/test_vectors/hevc/"
-SETS = ["main", "main_10", "main_still_picture"]
+SETS = ["main", "main_10", "main_still_picture", "rext"]
 # The only stream whose pictures differ in size.
 SIZES = {
     "VPSSPSPPS_A_MainConcept_1": [
@@ -58,12 +58,13 @@ def check(path):
     expected = info["md5_checksums"]
     size = (info["width"], info["height"])
     sizes = SIZES.get(path.stem, [size] * len(expected))
-    sample = 2 if info["bit_depth"] > 8 else 1
     with tempfile.TemporaryDirectory() as directory:
         output = pathlib.Path(directory) / "output.yuv"
         subprocess.run([DECODER, path, output], check=True, capture_output=True)
+        # Tells how many bytes there are per pixel.
+        scale = output.stat().st_size / max(1, sum(w * h for w, h in sizes))
         with output.open("rb") as file:
-            got = [hashlib.md5(file.read(w * h * 3 // 2 * sample)).hexdigest() for w, h in sizes]
+            got = [hashlib.md5(file.read(int(w * h * scale))).hexdigest() for w, h in sizes]
             complete = not file.read(1)
     return complete and got == expected
 

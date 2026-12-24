@@ -72,6 +72,8 @@ pub(crate) struct SliceHeader {
     pub qp: i32,
     pub cb_qp_offset: i32,
     pub cr_qp_offset: i32,
+    /// Coding units can choose further offsets from the list in the PPS.
+    pub cu_chroma_qp_offsets: bool,
     pub sao_luma: bool,
     pub sao_chroma: bool,
     pub deblocking_disabled: bool,
@@ -136,6 +138,15 @@ fn parse_weights(r: &mut BitReader, sps: &Sps, num_refs: [usize; 2]) -> Result<W
         }
     }
     let denominator = [luma, chroma as u32];
+    // Offsets count in steps of 8-bit samples or, with high precision, in
+    // steps of actual ones.
+    let precision = |bit_depth: u32| {
+        if sps.tools.high_precision_offsets {
+            (1i32 << (bit_depth - 1), 0)
+        } else {
+            (128, bit_depth - 8)
+        }
+    };
     let default = [(1 << luma, 0), (1 << chroma, 0), (1 << chroma, 0)];
     let mut weights = Weights { denominator, entries: [[default; MAX_REFS]; 2] };
     for (entries, &n) in weights.entries.iter_mut().zip(&num_refs) {
@@ -151,15 +162,18 @@ fn parse_weights(r: &mut BitReader, sps: &Sps, num_refs: [usize; 2]) -> Result<W
         for (entry, [luma_flag, chroma_flag]) in entries[..n].iter_mut().zip(flags) {
             if luma_flag {
                 let weight = (1 << luma) + r.se_range(-128, 127, "weight")?;
-                let offset = r.se_range(-128, 127, "weighted prediction offset")?;
-                entry[0] = (weight, offset << (sps.bit_depth_luma - 8));
+                let (half, shift) = precision(sps.bit_depth_luma);
+                let offset = r.se_range(-half, half - 1, "weighted prediction offset")?;
+                entry[0] = (weight, offset << shift);
             }
             if chroma_flag {
+                let (half, shift) = precision(sps.bit_depth_chroma);
                 for e in &mut entry[1..] {
                     let weight = (1 << chroma) + r.se_range(-128, 127, "weight")?;
-                    let delta = r.se_range(-512, 511, "weighted prediction offset")?;
-                    let offset = (128 + delta - ((128 * weight) >> chroma)).clamp(-128, 127);
-                    *e = (weight, offset << (sps.bit_depth_chroma - 8));
+                    let delta =
+                        r.se_range(-4 * half, 4 * half - 1, "weighted prediction offset")?;
+                    let offset = half + delta - ((half * weight) >> chroma);
+                    *e = (weight, offset.clamp(-half, half - 1) << shift);
                 }
             }
         }
@@ -325,6 +339,7 @@ impl SliceHeader {
             cb_qp_offset = r.se_range(-12, 12, "chroma QP offset")?;
             cr_qp_offset = r.se_range(-12, 12, "chroma QP offset")?;
         }
+        let cu_chroma_qp_offsets = pps.tools.chroma_qp_offsets.is_some() && r.flag()?;
         let mut deblocking_disabled = pps.deblocking_disabled;
         let mut beta_offset = pps.beta_offset;
         let mut tc_offset = pps.tc_offset;
@@ -363,6 +378,7 @@ impl SliceHeader {
             qp,
             cb_qp_offset,
             cr_qp_offset,
+            cu_chroma_qp_offsets,
             sao_luma,
             sao_chroma,
             deblocking_disabled,

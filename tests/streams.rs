@@ -2,7 +2,7 @@
 //! damaged streams to the decoder. See `tools/make_samples.py` for the origin
 //! of the files.
 
-use r265_tracer::{split_annex_b, starts_key_frame, Decoder, Frame, HashCheck, Options};
+use r265_tracer::{split_annex_b, starts_key_frame, Decoder, Frame, HashCheck, Hdr, Options};
 use std::path::Path;
 
 fn streams() -> Vec<(String, Vec<u8>)> {
@@ -272,6 +272,46 @@ fn timestamps_follow_the_pictures() {
     times.sort();
     assert!(times.into_iter().eq(0..number));
     assert!(frames[0].key && frames[1..].iter().all(|f| !f.key));
+}
+
+#[test]
+fn hdr_metadata() {
+    let stream = stream("hdr");
+    let mut nals = split_annex_b(&stream);
+    let check = |hdr: &Hdr| {
+        let display = hdr.mastering_display.unwrap();
+        assert_eq!(display.primaries, [(34000, 16000), (13250, 34500), (7500, 3000)]);
+        assert_eq!(display.white_point, (15635, 16450));
+        assert_eq!((display.max_luminance, display.min_luminance), (10_000_000, 50));
+        let light = hdr.content_light.unwrap();
+        assert_eq!((light.max_content, light.max_average), (1000, 400));
+    };
+    let frames = decode(nals.clone(), &Options::default());
+    assert_eq!(frames.len(), 6);
+    for frame in &frames {
+        check(&frame.hdr);
+        assert_eq!(frame.hdr.preferred_transfer, None);
+        let color = frame.color.unwrap();
+        assert_eq!((color.primaries, color.transfer, color.matrix), (9, 16, 9));
+    }
+
+    // Metadata end with the sequence they belong to. The second key frame
+    // gets a preferred transfer function only.
+    let key = nals.iter().rposition(|n| starts_key_frame(n)).unwrap();
+    let transfer = [39 << 1, 1, 147, 1, 18, 0x80];
+    let keep = nals[..key].iter().rposition(|n| nal_type(n) < 32).unwrap();
+    let mut index = 0;
+    nals.retain(|n| {
+        index += 1;
+        index <= keep + 1 || nal_type(n) != 39
+    });
+    let key = nals.iter().rposition(|n| starts_key_frame(n)).unwrap();
+    nals.insert(key, &transfer);
+    let frames = decode(nals, &Options::default());
+    check(&frames[2].hdr);
+    let mut expected = Hdr::default();
+    expected.preferred_transfer = Some(18);
+    assert!(frames[3..].iter().all(|f| f.hdr == expected));
 }
 
 #[test]

@@ -9,7 +9,8 @@ all their planes. Streams from x265 are decoded with FFmpeg and also carry an
 MD5 hash of each picture from the encoder.
 
 `stressN` streams come from the generator in src/stress.rs. Only streams on
-which FFmpeg and libde265 agree are taken.
+which FFmpeg and libde265 agree are taken: STRESS_SEEDS 0..800 and
+100000..100600.
 """
 
 import pathlib
@@ -19,6 +20,8 @@ import sys
 DATA = pathlib.Path(__file__).resolve().parent.parent / "data"
 MAX_SIZE = 12000
 MAX_STRESS = 32
+# Seeds from here on use the range extensions, see src/stress.rs.
+FIRST_EXTENDED = 100_000
 MOTION = "testsrc2=s=192x128:r=25"
 ZOOM = "mandelbrot=s=192x128:r=25:start_scale=0.4:end_scale=0.1"
 
@@ -34,6 +37,9 @@ X265 = {
     # With filters or temporal motion vectors, x265's refresh is not exact.
     "refresh": (MOTION, 40, "yuv420p", "intra-refresh=1:keyint=12:bframes=0:ref=1:"
                 "no-temporal-mvp=1:no-deblock=1:no-sao=1"),
+    "hdr": (ZOOM, 6, "yuv422p10le", "bframes=2:keyint=3:min-keyint=3:open-gop=0:hdr10=1:"
+            "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:max-cll=1000,400:"
+            "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)"),
     "yuv444": (ZOOM, 5, "yuv444p", "bframes=2:keyint=50"),
 }
 
@@ -95,14 +101,17 @@ def main():
         path.write_bytes(encode(*arguments))
         add(path, check=False)
 
-    taken = 0
+    taken = [0, 0]
     streams = pathlib.Path(sys.argv[1]).glob("stress*.hevc")
     for path in sorted(streams, key=lambda p: int(p.stem[6:])):
-        if taken == MAX_STRESS:
-            break
+        seed = int(path.stem[6:])
+        extended = seed >= FIRST_EXTENDED
+        # Every fourth of the extended ones uses tools that both decoders ignore.
+        if taken[extended] == MAX_STRESS or extended and seed % 4 == 0:
+            continue
         if path.stat().st_size <= MAX_SIZE and frame_count(path) >= 3 and add(path, check=True):
             (DATA / path.name).write_bytes(path.read_bytes())
-            taken += 1
+            taken[extended] += 1
     (DATA / "checksums.txt").write_text("".join(sorted(lines)))
 
 

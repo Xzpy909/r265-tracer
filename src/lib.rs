@@ -35,6 +35,7 @@ mod params;
 mod picture;
 mod residual;
 mod sao;
+mod sei;
 mod slice;
 #[cfg(test)]
 mod stress;
@@ -118,6 +119,41 @@ impl ColorInfo {
         ColorInfo { primaries: 2, transfer: 2, matrix: 2, full_range: false };
 }
 
+/// Colour volume of the display on which a video was mastered (SMPTE ST 2086).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MasteringDisplay {
+    /// CIE 1931 x and y of the red, green and blue primary, in units of 0.00002.
+    pub primaries: [(u16, u16); 3],
+    /// x and y of the white point, in units of 0.00002.
+    pub white_point: (u16, u16),
+    /// Highest luminance in units of 0.0001 cd/m².
+    pub max_luminance: u32,
+    /// Lowest luminance in units of 0.0001 cd/m².
+    pub min_luminance: u32,
+}
+
+/// Light levels of the content, in cd/m². 0 means unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentLight {
+    /// Brightest pixel of the video (MaxCLL).
+    pub max_content: u16,
+    /// Highest average of a frame (MaxFALL).
+    pub max_average: u16,
+}
+
+/// HDR metadata from SEI messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Hdr {
+    /// Display on which the video was mastered.
+    pub mastering_display: Option<MasteringDisplay>,
+    /// Light levels of the content.
+    pub content_light: Option<ContentLight>,
+    /// Transfer characteristics that a display should prefer to those in
+    /// [`ColorInfo::transfer`]. Broadcasts mark HLG in this way, with 18.
+    pub preferred_transfer: Option<u8>,
+}
+
 /// One plane of samples, stored without padding between rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plane {
@@ -184,6 +220,9 @@ pub struct Frame {
     pub hash: HashCheck,
     /// Colour description from the stream, if it has one.
     pub color: Option<ColorInfo>,
+    /// HDR metadata, which apply from the key frame they come with up to the
+    /// next one that starts anew.
+    pub hdr: Hdr,
     /// Position of 4:2:0 chroma samples (`chroma_sample_loc_type`, 0 to 5).
     pub chroma_location: u8,
 }

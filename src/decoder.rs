@@ -4,11 +4,10 @@
 use crate::bits;
 use crate::ctu::{Carry, SliceDecoder};
 use crate::error::{Error, Result};
-use crate::hash;
 use crate::params::{CtbLayout, Pps, Sps};
 use crate::picture::{Picture, NOT_DECODED};
 use crate::slice::{self, RefInfo, SliceHeader, SliceType};
-use crate::{deblock, sao, Frame, HashCheck, Options};
+use crate::{deblock, hash, sao, sei, Frame, HashCheck, Hdr, Options};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -104,6 +103,9 @@ pub struct Decoder {
     recovery_distance: Option<i32>,
     recovery_points: Vec<RecoveryPoint>,
     timestamp: Option<i64>,
+    /// HDR metadata in use and those that came since the last picture.
+    hdr: Hdr,
+    next_hdr: Hdr,
     /// POC of the last picture that others can count from (prevTid0Pic).
     previous_poc: i32,
 }
@@ -126,6 +128,8 @@ impl Decoder {
             recovery_distance: None,
             recovery_points: Vec::new(),
             timestamp: None,
+            hdr: Hdr::default(),
+            next_hdr: Hdr::default(),
             previous_poc: 0,
         }
     }
@@ -180,10 +184,10 @@ impl Decoder {
                     36 | 37 => self.end_sequence(),
                     39 => {
                         let data = bits::unescape(payload);
-                        if let Some(mut message) = hash::find_sei(&data, 6)? {
-                            let distance = message.se_range(-32768, 32767, "recovery point")?;
+                        if let Some(distance) = sei::recovery_point(&data)? {
                             self.recovery_distance = Some(distance);
                         }
+                        sei::update_hdr(&data, &mut self.next_hdr)?;
                     }
                     _ => {}
                 }
@@ -241,6 +245,7 @@ impl Decoder {
         self.sequence_start = true;
         self.last_started = None;
         self.recovery_distance = None;
+        self.next_hdr = Hdr::default();
         self.recovery_points.clear();
     }
 
@@ -370,7 +375,9 @@ impl Decoder {
         self.count += 1;
         if restarts {
             self.recovery_points.clear();
+            self.hdr = Hdr::default();
         }
+        sei::merge_hdr(&mut self.hdr, std::mem::take(&mut self.next_hdr));
         if let Some(distance) = recovery_distance {
             // Points that have been passed only matter up to the latest one.
             if self.recovery_points.len() >= 32 {
@@ -382,6 +389,7 @@ impl Decoder {
         let mut picture = Picture::new(&sps, poc);
         picture.timestamp = self.timestamp;
         picture.key = key;
+        picture.hdr = self.hdr;
         let mut current = Current {
             number,
             layout,
@@ -675,6 +683,7 @@ fn to_frame(picture: &Picture) -> Frame {
         damaged: picture.damaged.is_some(),
         hash: picture.hash,
         color: sps.color,
+        hdr: picture.hdr,
         chroma_location: sps.chroma_loc,
     }
 }

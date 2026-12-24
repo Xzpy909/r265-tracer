@@ -80,12 +80,34 @@ fn idst(s: &[i32; 4]) -> [i32; 4] {
     ]
 }
 
+/// Value ranges that depend on the bit depth and on extended_precision_processing.
+#[derive(Clone, Copy)]
+pub(crate) struct Precision {
+    /// Bits of a coefficient without its sign.
+    pub coefficient_bits: u32,
+    /// Final shift from intermediate values to the residual (bdShift).
+    shift: u32,
+}
+
+impl Precision {
+    pub fn new(bit_depth: u32, coefficient_bits: u32) -> Precision {
+        // Coefficients have more than 15 bits only with extended precision,
+        // which also asks for a shift of at least 11.
+        let min = if coefficient_bits > 15 { 11 } else { 0 };
+        Precision { coefficient_bits, shift: (20 - bit_depth).max(min) }
+    }
+
+    pub fn clamp(self, v: i64) -> i32 {
+        v.clamp(-1 << self.coefficient_bits, (1 << self.coefficient_bits) - 1) as i32
+    }
+}
+
 /// Transforms columns, then rows. `columns` and `rows` bound the area that
 /// holds nonzero coefficients.
 #[inline]
 fn inverse_2d<const N: usize>(
     coeffs: &mut [i32],
-    bit_depth: u32,
+    precision: Precision,
     columns: usize,
     rows: usize,
     transform: impl Fn(&[i32; N], usize) -> [i32; N],
@@ -94,10 +116,10 @@ fn inverse_2d<const N: usize>(
         let input: [i32; N] = std::array::from_fn(|y| coeffs[y * N + x]);
         let output = transform(&input, rows);
         for (y, v) in output.into_iter().enumerate() {
-            coeffs[y * N + x] = ((v + 64) >> 7).clamp(-32768, 32767);
+            coeffs[y * N + x] = precision.clamp(((v + 64) >> 7) as i64);
         }
     }
-    let shift = 20 - bit_depth;
+    let shift = precision.shift;
     let round = 1 << (shift - 1);
     for row in coeffs[..N * N].chunks_exact_mut(N) {
         let mut input = [0; N];
@@ -113,34 +135,61 @@ fn inverse_2d<const N: usize>(
 pub(crate) fn inverse_dct(
     coeffs: &mut [i32],
     log2_size: u32,
-    bit_depth: u32,
+    precision: Precision,
     columns: usize,
     rows: usize,
 ) {
     if columns == 1 && rows == 1 {
-        let shift = 20 - bit_depth;
+        let shift = precision.shift;
         let first = (coeffs[0] * 64 + 64) >> 7;
         coeffs[..1 << (2 * log2_size)].fill((first * 64 + (1 << (shift - 1))) >> shift);
         return;
     }
     match log2_size {
-        2 => inverse_2d::<4>(coeffs, bit_depth, columns, rows, idct),
-        3 => inverse_2d::<8>(coeffs, bit_depth, columns, rows, idct),
-        4 => inverse_2d::<16>(coeffs, bit_depth, columns, rows, idct),
-        _ => inverse_2d::<32>(coeffs, bit_depth, columns, rows, idct),
+        2 => inverse_2d::<4>(coeffs, precision, columns, rows, idct),
+        3 => inverse_2d::<8>(coeffs, precision, columns, rows, idct),
+        4 => inverse_2d::<16>(coeffs, precision, columns, rows, idct),
+        _ => inverse_2d::<32>(coeffs, precision, columns, rows, idct),
     }
 }
 
 /// The 4x4 sine transform used for intra luma blocks.
-pub(crate) fn inverse_dst(coeffs: &mut [i32], bit_depth: u32) {
-    inverse_2d::<4>(coeffs, bit_depth, 4, 4, |s, _| idst(s));
+pub(crate) fn inverse_dst(coeffs: &mut [i32], precision: Precision) {
+    inverse_2d::<4>(coeffs, precision, 4, 4, |s, _| idst(s));
 }
 
-/// Scaling for 4x4 blocks whose transform is skipped (8.6.4.2).
-pub(crate) fn transform_skip(coeffs: &mut [i32], bit_depth: u32) {
-    let shift = 20 - bit_depth;
-    for c in &mut coeffs[..16] {
-        *c = ((*c << 7) + (1 << (shift - 1))) >> shift;
+/// Scaling for blocks whose transform is skipped (8.6.4.2).
+pub(crate) fn transform_skip(coeffs: &mut [i32], log2_size: u32, precision: Precision) {
+    let Precision { shift, coefficient_bits } = precision;
+    let extended = coefficient_bits > 15;
+    let up = log2_size + if extended { 5.min(shift - 2) } else { 5 };
+    for c in coeffs {
+        *c = ((*c << up) + (1 << (shift - 1))) >> shift;
+    }
+}
+
+/// Direction in which residuals are coded as differences (RDPCM).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Differences {
+    Horizontal,
+    Vertical,
+}
+
+/// Turns differences between neighbouring residuals into residuals (8.6.6).
+pub(crate) fn accumulate(residual: &mut [i32], size: usize, direction: Differences) {
+    match direction {
+        Differences::Horizontal => {
+            for row in residual.chunks_exact_mut(size) {
+                for x in 1..size {
+                    row[x] += row[x - 1];
+                }
+            }
+        }
+        Differences::Vertical => {
+            for i in size..residual.len() {
+                residual[i] += residual[i - size];
+            }
+        }
     }
 }
 
@@ -172,8 +221,9 @@ mod tests {
                 let mut a = vec![0; 1 << (2 * log2)];
                 a[0] = dc;
                 let mut b = a.clone();
-                inverse_dct(&mut a, log2, 8, 1, 1);
-                inverse_dct(&mut b, log2, 8, 2, 2);
+                let precision = Precision::new(8, 15);
+                inverse_dct(&mut a, log2, precision, 1, 1);
+                inverse_dct(&mut b, log2, precision, 2, 2);
                 assert_eq!(a, b);
             }
         }
