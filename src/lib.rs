@@ -36,6 +36,7 @@ mod motion;
 mod mp4;
 mod params;
 mod picture;
+mod reference;
 mod residual;
 mod sao;
 mod sei;
@@ -45,6 +46,7 @@ mod source;
 mod stress;
 mod transform;
 mod video;
+mod work;
 
 pub use bits::{split_annex_b, starts_key_frame};
 pub use container::{Container, Packet};
@@ -68,11 +70,20 @@ pub struct Options {
     /// point. The first pictures then look wrong and are marked as damaged.
     /// Off by default.
     pub start_anywhere: bool,
+    /// Number of threads that decode, each a different picture. 1 is the
+    /// default and means that the decoder works in the thread that calls it.
+    /// 0 stands for one thread per processor core.
+    ///
+    /// With several threads, pictures come out of [`Decoder::next_frame`]
+    /// later, by up to two more pictures than there are threads, and [`Decoder::push_nal`] does not report
+    /// errors in the contents of slices: they only lead to
+    /// [`Frame::damaged`]. The frames themselves are the same.
+    pub threads: usize,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_pixels: 1 << 26, verify_hashes: false, start_anywhere: false }
+        Options { max_pixels: 1 << 26, verify_hashes: false, start_anywhere: false, threads: 1 }
     }
 }
 
@@ -175,14 +186,6 @@ pub struct Plane {
 impl Plane {
     pub(crate) fn new(width: usize, height: usize) -> Plane {
         Plane { width, height, data: vec![0; width * height] }
-    }
-
-    fn crop(&self, x: usize, y: usize, width: usize, height: usize) -> Plane {
-        let mut data = Vec::with_capacity(width * height);
-        for row in y..y + height {
-            data.extend_from_slice(&self.data[row * self.width + x..][..width]);
-        }
-        Plane { width, height, data }
     }
 }
 

@@ -6,6 +6,9 @@
 //! Samples are written as 8 bits, or as 16 bits little endian if any plane
 //! has more. Without an output file it only checks the stream: it compares
 //! the pictures with the hashes in the stream and reports the speed.
+//!
+//! The environment variable `THREADS` sets the number of threads, by default
+//! one per processor core.
 
 use r265_tracer::{split_annex_b, Decoder, Frame, HashCheck, Options, Video};
 use std::error::Error;
@@ -28,6 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut options = Options::default();
     options.verify_hashes = output.is_none();
+    options.threads = std::env::var("THREADS").map_or(Ok(0), |threads| threads.parse())?;
     let mut summary = Summary::default();
     let mut errors = 0;
     let start = Instant::now();

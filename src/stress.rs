@@ -17,7 +17,9 @@ use crate::cabac::{Cabac, Context};
 use crate::ctu::{Carry, SliceDecoder};
 use crate::params::{CtbLayout, Pps, Sps};
 use crate::picture::Picture;
+use crate::reference::RefPicture;
 use crate::slice::SliceHeader;
+use crate::work::RefLists;
 use crate::{split_annex_b, Decoder, Options};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -745,7 +747,7 @@ fn generate(seed: u64) -> Option<Vec<u8>> {
 
     // Nothing that is written depends on the samples or the motion of the
     // reference pictures, so any picture can stand in for them here.
-    let grey = Arc::new(Picture::grey(&sps, 0));
+    let grey = Arc::new(RefPicture::grey(&sps, 0));
     let refs = [vec![grey.clone(); 16], vec![grey; 16]];
     let mut kept: Vec<Kept> = Vec::new();
     let mut base = 0;
@@ -805,7 +807,7 @@ fn write_picture(
     sps: &Arc<Sps>,
     pps: &Pps,
     layout: &CtbLayout,
-    refs: &[Vec<Arc<Picture>>; 2],
+    refs: &RefLists,
     plan: &PicturePlan,
     nal_type: u8,
     intra_percent: u32,
@@ -889,7 +891,7 @@ fn write_picture(
         let mut decoder =
             SliceDecoder::new(sps, pps, layout, &header, refs, &mut pic, cabac, carry.take())
                 .unwrap();
-        let next = decoder.slice_data().ok()?;
+        let next = decoder.slice_data(&mut |_| ()).ok()?;
         let generator = decoder.cabac.generator.take().unwrap();
         assert_eq!(next.next_ts(), ts + ctbs);
         ts += ctbs;
