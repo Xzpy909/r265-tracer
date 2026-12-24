@@ -12,7 +12,8 @@ keywords = ["h265", "hevc", "video", "decoder"]
 
 [features]
 default = ["simd"]
-# Faster code for x86-64 processors with AVX2, which needs some `unsafe`.
+# Faster code for x86-64 processors with AVX2 and for 64-bit ARM processors,
+# which needs some `unsafe`.
 simd = []
 
 [dependencies]
