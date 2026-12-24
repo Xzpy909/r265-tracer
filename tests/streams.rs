@@ -25,8 +25,26 @@ fn stream(name: &str) -> Vec<u8> {
     streams().into_iter().find(|(n, _)| n == name).unwrap().1
 }
 
-/// Decodes NAL units and ignores errors.
+/// Decodes NAL units and ignores errors. Also checks that the number of
+/// threads makes no difference.
 fn decode<'a>(nals: impl IntoIterator<Item = &'a [u8]>, options: &Options) -> Vec<Frame> {
+    let nals: Vec<_> = nals.into_iter().collect();
+    let frames = decode_once(&nals, options);
+    let parallel = decode_once(&nals, &with_threads(options, 3));
+    assert_eq!(frames.len(), parallel.len());
+    for (i, (a, b)) in frames.iter().zip(&parallel).enumerate() {
+        assert!(a == b, "frame {i} is different with threads");
+    }
+    frames
+}
+
+fn with_threads(options: &Options, threads: usize) -> Options {
+    let mut options = options.clone();
+    options.threads = threads;
+    options
+}
+
+fn decode_once(nals: &[&[u8]], options: &Options) -> Vec<Frame> {
     let mut decoder = Decoder::new(options.clone());
     let mut frames = Vec::new();
     for nal in nals {
@@ -319,22 +337,41 @@ fn seeking_with_reset() {
     let stream = stream("open_gop");
     let nals = split_annex_b(&stream);
     let complete = decode(nals.clone(), &Options::default());
-    let mut decoder = Decoder::new(Options::default());
-    for nal in &nals[..nals.len() / 2] {
-        decoder.push_nal(nal).unwrap();
+    for threads in [1, 3] {
+        let mut decoder = Decoder::new(with_threads(&Options::default(), threads));
+        for nal in &nals[..nals.len() / 2] {
+            decoder.push_nal(nal).unwrap();
+        }
+        decoder.reset();
+        assert!(decoder.next_frame().is_none());
+        // Parameter sets are still known, so the key frame itself is enough.
+        let key = nals.iter().rposition(|n| starts_key_frame(n)).unwrap();
+        for nal in &nals[key..] {
+            decoder.push_nal(nal).unwrap();
+        }
+        decoder.flush();
+        let frames: Vec<_> = std::iter::from_fn(|| decoder.next_frame()).collect();
+        assert!(!frames.is_empty() && frames[0].key && frames.iter().all(|f| !f.damaged));
+        let tail = &complete[complete.len() - frames.len()..];
+        assert!(frames.iter().zip(tail).all(|(a, b)| a.planes == b.planes));
     }
-    decoder.reset();
-    assert!(decoder.next_frame().is_none());
-    // Parameter sets are still known, so the key frame itself is enough.
-    let key = nals.iter().rposition(|n| starts_key_frame(n)).unwrap();
-    for nal in &nals[key..] {
-        decoder.push_nal(nal).unwrap();
+}
+
+/// A decoder may be dropped while its threads are busy, at any point.
+#[test]
+fn threads_can_be_abandoned() {
+    let stream = stream("open_gop");
+    let nals = split_annex_b(&stream);
+    for end in 0..nals.len() {
+        let mut decoder = Decoder::new(with_threads(&Options::default(), 2));
+        for nal in &nals[..end] {
+            decoder.push_nal(nal).unwrap();
+        }
+        // Without a flush, frames come only when they are complete.
+        while let Some(frame) = decoder.next_frame() {
+            assert!(!frame.damaged);
+        }
     }
-    decoder.flush();
-    let frames: Vec<_> = std::iter::from_fn(|| decoder.next_frame()).collect();
-    assert!(!frames.is_empty() && frames[0].key && frames.iter().all(|f| !f.damaged));
-    let tail = &complete[complete.len() - frames.len()..];
-    assert!(frames.iter().zip(tail).all(|(a, b)| a.planes == b.planes));
 }
 
 /// Damaged input may decode to garbage or fail, but must not panic. Debug

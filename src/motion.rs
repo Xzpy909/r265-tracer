@@ -2,6 +2,7 @@
 
 use crate::params::{CtbLayout, Pps};
 use crate::picture::Picture;
+use crate::reference::RefPicture;
 use crate::slice::{SliceHeader, SliceType};
 
 /// Motion vector in quarter luma samples, as (x, y).
@@ -50,7 +51,7 @@ pub(crate) struct Context<'a> {
     pub header: &'a SliceHeader,
     pub pic: &'a Picture,
     /// Picture that temporal candidates come from, if they are enabled.
-    pub collocated: Option<&'a Picture>,
+    pub collocated: Option<&'a RefPicture>,
     /// Address of the current CTB.
     pub ctb: usize,
 }
@@ -201,29 +202,26 @@ impl Context<'_> {
 
     fn collocated_mv(
         &self,
-        col: &Picture,
+        col: &RefPicture,
         x: usize,
         y: usize,
         l: usize,
         ref_idx: usize,
     ) -> Option<Mv> {
-        // Motion is kept for blocks of 16x16 samples only.
-        let (x, y) = (x & !15, y & !15);
-        let motion = &col.motion[col.unit(x, y)];
-        let from = match (motion.uses(0), motion.uses(1)) {
-            (false, false) => return None,
-            (true, false) => 0,
-            (false, true) => 1,
-            (true, true) if self.header.no_backward_refs => l,
-            // The list opposite to the one the collocated picture is in.
-            (true, true) => 1 - self.header.collocated_list,
+        let (mv, col_ref) = match col.motion(x, y).lists {
+            [None, None] => return None,
+            [Some(only), None] | [None, Some(only)] => only,
+            lists @ [Some(_), Some(_)] => {
+                // Otherwise the list opposite to the one the collocated
+                // picture is in.
+                let backward = !self.header.no_backward_refs;
+                lists[if backward { 1 - self.header.collocated_list } else { l }]?
+            }
         };
-        let col_ref = col.slice_at(x, y).refs[from][motion.ref_idx[from] as usize];
         let target = self.header.refs[l][ref_idx];
         if col_ref.long_term != target.long_term {
             return None;
         }
-        let mv = motion.mv[from];
         let col_distance = col.poc.wrapping_sub(col_ref.poc);
         let distance = self.pic.poc.wrapping_sub(target.poc);
         if target.long_term || col_distance == distance {

@@ -2,12 +2,12 @@
 //! sets (H.265 8.3) and the decoded picture buffer (C.5.2).
 
 use crate::bits;
-use crate::ctu::{Carry, SliceDecoder};
 use crate::error::{Error, Result};
 use crate::params::{CtbLayout, Pps, Sps};
-use crate::picture::{Picture, NOT_DECODED};
+use crate::reference::RefPicture;
 use crate::slice::{self, RefInfo, SliceHeader, SliceType};
-use crate::{deblock, hash, sao, sei, Frame, HashCheck, Hdr, Options};
+use crate::work::{Condition, Pool, RefLists, Slice, Work};
+use crate::{hash, sei, Frame, Hdr, Options};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -29,8 +29,7 @@ enum Marking {
 
 /// A picture in the decoded picture buffer.
 struct Stored {
-    picture: Arc<Picture>,
-    poc: i32,
+    picture: Arc<RefPicture>,
     marking: Marking,
     wanted_for_output: bool,
     /// Pictures that came after it in decoding order while it was waiting.
@@ -50,25 +49,40 @@ struct RecoveryPoint {
 /// A reference picture of the current picture.
 #[derive(Clone)]
 struct Reference {
-    picture: Arc<Picture>,
+    picture: Arc<RefPicture>,
     info: RefInfo,
 }
 
-struct Current {
-    /// Position in decoding order.
-    number: u64,
-    sps: Arc<Sps>,
-    pps: Arc<Pps>,
-    layout: CtbLayout,
-    picture: Picture,
-    /// Pictures the current one may refer to, in the order of the initial
-    /// list: before it, after it, long-term.
+/// Pictures that the current one may refer to.
+#[derive(Default)]
+struct ReferenceSet {
+    /// In the order of the initial list: before it, after it, long-term.
     before: Vec<Reference>,
     after: Vec<Reference>,
     long_term: Vec<Reference>,
-    /// Reference picture lists of the current slice.
-    refs: [Vec<Arc<Picture>>; 2],
-    carry: Option<Carry>,
+    /// See [`Condition`].
+    lost: Option<u64>,
+    start: Option<u64>,
+}
+
+/// What happens with the slices of the current picture.
+enum State {
+    /// They are decoded at once.
+    Working(Box<Work>),
+    /// They are kept for a thread, which begins by calling the function.
+    Collecting(Box<dyn FnOnce() -> Work + Send>, Vec<Slice>),
+}
+
+struct Current {
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
+    picture: Arc<RefPicture>,
+    state: State,
+    condition: Condition,
+    references: ReferenceSet,
+    last_header: Option<SliceHeader>,
+    /// Reference picture lists of the current slice, unless it is unusable.
+    refs: Option<Arc<RefLists>>,
     output: bool,
 }
 
@@ -86,7 +100,13 @@ pub struct Decoder {
     pps: BTreeMap<u32, Arc<Pps>>,
     current: Option<Current>,
     stored: Vec<Stored>,
-    ready: VecDeque<Arc<Picture>>,
+    ready: VecDeque<Arc<RefPicture>>,
+    /// Number of threads, and the threads if they have been started.
+    threads: usize,
+    pool: Option<Pool>,
+    /// No more pictures will come, so it makes sense to wait for those that
+    /// are being decoded.
+    draining: bool,
     /// The next picture starts a new sequence: at the start of the stream
     /// and after an end of sequence NAL unit.
     sequence_start: bool,
@@ -113,6 +133,8 @@ pub struct Decoder {
 impl Decoder {
     /// Creates a decoder.
     pub fn new(options: Options) -> Decoder {
+        let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = if options.threads == 0 { cores() } else { options.threads };
         Decoder {
             options,
             sps: BTreeMap::new(),
@@ -120,6 +142,9 @@ impl Decoder {
             current: None,
             stored: Vec::new(),
             ready: VecDeque::new(),
+            threads,
+            pool: None,
+            draining: false,
             sequence_start: true,
             skip_leading: false,
             skipping: true,
@@ -139,6 +164,7 @@ impl Decoder {
     /// Decoding starts at the first key frame or recovery point; slices before
     /// it are ignored. See also [`Options::start_anywhere`].
     pub fn push_nal(&mut self, nal: &[u8]) -> Result<()> {
+        self.draining = false;
         let [first, second, payload @ ..] = nal else {
             return Err(Error::Truncated);
         };
@@ -153,7 +179,7 @@ impl Decoder {
         match nal_type {
             0..=9 | BLA_W_LP..=CRA => {
                 let base_layer = second & 7 == 1;
-                self.slice_segment(nal_type, base_layer, &bits::unescape(payload))
+                self.slice_segment(nal_type, base_layer, bits::unescape(payload))
             }
             // Parameter sets, delimiters and prefix SEI messages precede the
             // first slice of a picture.
@@ -216,6 +242,7 @@ impl Decoder {
         self.output_all();
         self.end_sequence();
         self.skipping = true;
+        self.draining = true;
     }
 
     /// Forgets all pictures, including those that are ready but have not been
@@ -250,20 +277,26 @@ impl Decoder {
     }
 
     /// Returns the next picture in output order, if one is ready.
+    ///
+    /// After [`flush`](Decoder::flush) this waits for pictures that other
+    /// threads are still decoding, and `None` means that there are no more.
     pub fn next_frame(&mut self) -> Option<Frame> {
-        self.ready.pop_front().map(|picture| to_frame(&picture))
+        if !self.draining && !self.ready.front()?.is_finished() {
+            return None;
+        }
+        self.ready.pop_front().map(|picture| picture.to_frame())
     }
 
-    fn slice_segment(&mut self, nal_type: u8, base_layer: bool, data: &[u8]) -> Result<()> {
-        let (first, pps_id) = slice::peek_pps_id(nal_type, data)?;
+    fn slice_segment(&mut self, nal_type: u8, base_layer: bool, data: Vec<u8>) -> Result<()> {
+        let (first, pps_id) = slice::peek_pps_id(nal_type, &data)?;
         // Parameter sets cannot change while a picture is being decoded.
         let sets = self.pps.get(&pps_id).ok_or(Error::Invalid("missing PPS")).and_then(|pps| {
             let sps = self.sps.get(&pps.sps_id).ok_or(Error::Invalid("missing SPS"))?;
             Ok((sps.clone(), pps.clone()))
         });
-        let previous = self.current.as_ref().and_then(|c| c.picture.slices.last());
+        let previous = self.current.as_ref().and_then(|c| c.last_header.as_ref());
         let header = sets.and_then(|(sps, pps)| {
-            let header = SliceHeader::parse(nal_type, data, &sps, &pps, previous)?;
+            let header = SliceHeader::parse(nal_type, &data, &sps, &pps, previous)?;
             Ok((header, sps, pps))
         });
         let (header, sps, pps) = match header {
@@ -320,7 +353,7 @@ impl Decoder {
 
     fn mark_damaged(&mut self) {
         if let Some(current) = &mut self.current {
-            current.picture.damaged = Some(current.number);
+            current.condition.damaged = true;
         }
     }
 
@@ -386,23 +419,10 @@ impl Decoder {
             let recovered = poc.wrapping_add(distance);
             self.recovery_points.push(RecoveryPoint { number, poc, recovered });
         }
-        let mut picture = Picture::new(&sps, poc);
+        let mut picture = RefPicture::new(&sps, poc);
         picture.timestamp = self.timestamp;
         picture.key = key;
         picture.hdr = self.hdr;
-        let mut current = Current {
-            number,
-            layout,
-            picture,
-            sps,
-            pps,
-            before: Vec::new(),
-            after: Vec::new(),
-            long_term: Vec::new(),
-            refs: [Vec::new(), Vec::new()],
-            carry: None,
-            output: header.pic_output,
-        };
         if restarts {
             for stored in &mut self.stored {
                 stored.marking = Marking::Unused;
@@ -415,20 +435,57 @@ impl Decoder {
                 self.output_all();
             }
         }
-        if !idr {
-            self.reference_picture_set(header, &mut current);
-        }
-        self.bump(&current.sps, true);
-        self.current = Some(current);
+        let references = if idr {
+            ReferenceSet::default()
+        } else {
+            self.reference_picture_set(header, &sps, poc, number)
+        };
+        self.bump(&sps, true);
+
+        let ReferenceSet { before, after, long_term, .. } = &references;
+        let near = before.iter().chain(after);
+        let substitute = near.clone().min_by_key(|r| r.info.poc.abs_diff(poc));
+        let substitute = substitute.map(|r| r.picture.clone());
+        let condition = Condition {
+            damaged: false,
+            references: near.chain(long_term).map(|r| r.picture.clone()).collect(),
+            lost: references.lost,
+            start: references.start,
+            hash: None,
+        };
+        let picture = Arc::new(picture);
+        let (target, work_sps, work_pps) = (picture.clone(), sps.clone(), pps.clone());
+        let start = move || Work::new(number, work_sps, work_pps, layout, target, substitute);
+        let state = if self.threads > 1 {
+            State::Collecting(Box::new(start), Vec::new())
+        } else {
+            State::Working(Box::new(start()))
+        };
+        self.current = Some(Current {
+            sps,
+            pps,
+            picture,
+            state,
+            condition,
+            references,
+            last_header: None,
+            refs: None,
+            output: header.pic_output,
+        });
         Ok(true)
     }
 
     /// Marks the stored pictures and collects the references of the current
     /// one (8.3.2). For missing pictures it takes the nearest one there is, or
     /// a grey one.
-    fn reference_picture_set(&mut self, header: &SliceHeader, current: &mut Current) {
-        let sps = current.sps.clone();
-        let poc = current.picture.poc;
+    fn reference_picture_set(
+        &mut self,
+        header: &SliceHeader,
+        sps: &Arc<Sps>,
+        poc: i32,
+        number: u64,
+    ) -> ReferenceSet {
+        let mut set = ReferenceSet::default();
         let mut markings = vec![Marking::Unused; self.stored.len()];
         let mut find = |wanted: i32, mask: i32, marking: Marking| {
             let found = self.stored.iter().position(|s| {
@@ -436,7 +493,7 @@ impl Decoder {
                     Marking::LongTerm => s.marking != Marking::Unused,
                     _ => s.marking == Marking::ShortTerm,
                 };
-                usable && s.poc & mask == wanted & mask && s.picture.matches(&sps)
+                usable && s.picture.poc & mask == wanted & mask && s.picture.matches(sps)
             });
             if let Some(i) = found {
                 markings[i] = marking;
@@ -445,13 +502,15 @@ impl Decoder {
         };
         let mut grey = None;
         let mut missing = Vec::new();
-        let mut reference = |found: Option<Arc<Picture>>, poc: i32, long_term: bool| {
+        let mut reference = |found: Option<Arc<RefPicture>>, poc: i32, long_term: bool| {
             let picture = found.unwrap_or_else(|| {
                 missing.push(poc);
-                let others = self.stored.iter().filter(|s| s.picture.matches(&sps));
-                match others.min_by_key(|s| s.poc.abs_diff(poc)) {
+                let others = self.stored.iter().filter(|s| s.picture.matches(sps));
+                match others.min_by_key(|s| s.picture.poc.abs_diff(poc)) {
                     Some(nearest) => nearest.picture.clone(),
-                    None => grey.get_or_insert_with(|| Arc::new(Picture::grey(&sps, poc))).clone(),
+                    None => {
+                        grey.get_or_insert_with(|| Arc::new(RefPicture::grey(sps, poc))).clone()
+                    }
                 }
             });
             Reference { info: RefInfo { poc, long_term }, picture }
@@ -469,13 +528,11 @@ impl Decoder {
             let found = find(wanted, mask, Marking::LongTerm);
             if entry.used {
                 let poc = found.as_ref().map_or(wanted, |p| p.poc);
-                current.long_term.push(reference(found, poc, true));
+                set.long_term.push(reference(found, poc, true));
             }
         }
         let sets = &header.short_term_refs;
-        for (entries, list) in
-            [(&sets.before, &mut current.before), (&sets.after, &mut current.after)]
-        {
+        for (entries, list) in [(&sets.before, &mut set.before), (&sets.after, &mut set.after)] {
             for entry in entries {
                 let wanted = poc.wrapping_add(entry.delta_poc);
                 let found = find(wanted, -1, Marking::ShortTerm);
@@ -487,32 +544,37 @@ impl Decoder {
         for (stored, marking) in self.stored.iter_mut().zip(markings) {
             stored.marking = marking;
         }
-        let used = current.before.iter().chain(&current.after).chain(&current.long_term);
-        let inherited = used.filter_map(|r| r.picture.damaged);
         // A missing picture from before a recovery point was lost before it.
         let points = &self.recovery_points;
         let lost = missing.iter().map(|&missing| {
             let after = points.iter().filter(|p| missing < p.poc).map(|p| p.number).min();
-            after.unwrap_or(current.number + 1).saturating_sub(1)
+            after.unwrap_or(number + 1).saturating_sub(1)
         });
-        let damaged = inherited.chain(lost).max();
+        set.lost = lost.max();
         // Once a recovery point has been reached, what was before it has no
         // effect any more.
-        let start = points.iter().filter(|p| p.recovered <= poc).map(|p| p.number).max();
-        current.picture.damaged = damaged.filter(|&number| start.map_or(true, |s| number >= s));
+        set.start = points.iter().filter(|p| p.recovered <= poc).map(|p| p.number).max();
+        set
     }
 
-    /// Filters the current picture and stores it.
+    /// Completes the current picture and stores it.
     fn finish_picture(&mut self) {
-        let Some(mut current) = self.current.take() else { return };
-        deblock::filter(&mut current.picture, &current.sps, &current.pps);
-        sao::filter(&mut current.picture, &current.sps, &current.pps, &current.layout);
-        current.conceal();
-        let mut picture = current.picture;
-        picture.release_block_data();
-        if picture.hash_expected.is_some() {
-            let matches = picture.hash_expected.take().is_some_and(|h| h.matches(&picture));
-            picture.hash = if matches { HashCheck::Match } else { HashCheck::Mismatch };
+        let Some(current) = self.current.take() else { return };
+        let Current { picture, state, condition, .. } = current;
+        match state {
+            State::Working(work) => work.finish(condition),
+            State::Collecting(start, slices) => {
+                let job = move || {
+                    let mut work = start();
+                    let mut condition = condition;
+                    for slice in slices {
+                        condition.damaged |= work.decode_slice(slice).is_err();
+                    }
+                    work.finish(condition);
+                };
+                let pool = self.pool.get_or_insert_with(|| Pool::new(self.threads));
+                pool.run(picture.clone(), Box::new(job));
+            }
         }
         if current.output {
             for stored in &mut self.stored {
@@ -520,8 +582,7 @@ impl Decoder {
             }
         }
         self.stored.push(Stored {
-            poc: picture.poc,
-            picture: Arc::new(picture),
+            picture,
             marking: Marking::ShortTerm,
             wanted_for_output: current.output,
             latency: 0,
@@ -548,7 +609,7 @@ impl Decoder {
     /// Outputs the waiting picture with the lowest POC.
     fn output_one(&mut self) -> bool {
         let waiting = self.stored.iter_mut().filter(|s| s.wanted_for_output);
-        let Some(next) = waiting.min_by_key(|s| s.poc) else { return false };
+        let Some(next) = waiting.min_by_key(|s| s.picture.poc) else { return false };
         next.wanted_for_output = false;
         self.ready.push_back(next.picture.clone());
         true
@@ -561,9 +622,9 @@ impl Decoder {
 
     fn suffix_sei(&mut self, data: &[u8]) -> Result<()> {
         if let (Some(current), true) = (&mut self.current, self.options.verify_hashes) {
-            if let Some(hash) = hash::parse_sei(data, current.picture.planes.len())? {
+            if let Some(hash) = hash::parse_sei(data, current.sps.chroma.planes())? {
                 // A second hash belongs to a picture that got lost.
-                current.picture.hash_expected.get_or_insert(hash);
+                current.condition.hash.get_or_insert(hash);
             }
         }
         Ok(())
@@ -571,40 +632,33 @@ impl Decoder {
 }
 
 impl Current {
-    fn decode_slice(&mut self, mut header: SliceHeader, data: &[u8]) -> Result<()> {
+    fn decode_slice(&mut self, mut header: SliceHeader, data: Vec<u8>) -> Result<()> {
         if !header.dependent {
-            // If this slice fails, dependent ones must not continue the last.
-            self.carry = None;
-            self.build_lists(&mut header)?;
+            self.refs = None;
+            self.refs = Some(Arc::new(self.build_lists(&mut header)?));
         }
-        self.picture.slices.push(header.clone());
-        let carry = SliceDecoder::decode(
-            &self.sps,
-            &self.pps,
-            &self.layout,
-            &header,
-            &self.refs,
-            &mut self.picture,
-            data,
-            self.carry.take(),
-        )?;
-        self.carry = Some(carry);
-        Ok(())
+        let refs = self.refs.clone().ok_or(Error::Invalid("dependent slice without a slice"))?;
+        self.last_header = Some(header.clone());
+        let slice = Slice { header, refs, data };
+        match &mut self.state {
+            State::Working(work) => work.decode_slice(slice),
+            State::Collecting(_, slices) => {
+                slices.push(slice);
+                Ok(())
+            }
+        }
     }
 
     /// Constructs the reference picture lists (8.3.4).
-    fn build_lists(&mut self, header: &mut SliceHeader) -> Result<()> {
-        self.refs = [Vec::new(), Vec::new()];
+    fn build_lists(&self, header: &mut SliceHeader) -> Result<RefLists> {
+        let mut refs = [Vec::new(), Vec::new()];
         if header.slice_type == SliceType::I {
-            return Ok(());
+            return Ok(refs);
         }
+        let ReferenceSet { before, after, long_term, .. } = &self.references;
         let mut no_backward = true;
-        for l in 0..2 {
-            let sets = if l == 0 {
-                [&self.before, &self.after, &self.long_term]
-            } else {
-                [&self.after, &self.before, &self.long_term]
-            };
+        for (l, list) in refs.iter_mut().enumerate() {
+            let sets = if l == 0 { [before, after, long_term] } else { [after, before, long_term] };
             let candidates: Vec<&Reference> = sets.into_iter().flatten().collect();
             if candidates.is_empty() {
                 return Err(Error::Invalid("number of reference pictures"));
@@ -618,72 +672,10 @@ impl Current {
                     candidates.get(index).ok_or(Error::Invalid("reference picture list"))?;
                 header.refs[l][i] = reference.info;
                 no_backward &= reference.info.poc <= self.picture.poc;
-                self.refs[l].push(reference.picture.clone());
+                list.push(reference.picture.clone());
             }
         }
         header.no_backward_refs = no_backward;
-        Ok(())
-    }
-
-    /// Fills the parts of the picture that no slice covered with those of
-    /// the nearest reference picture, or with grey.
-    fn conceal(&mut self) {
-        let picture = &mut self.picture;
-        if !picture.slice_addr.contains(&NOT_DECODED) {
-            return;
-        }
-        picture.damaged = Some(self.number);
-        let poc = picture.poc;
-        let references = self.before.iter().chain(&self.after);
-        let source = references.min_by_key(|r| r.info.poc.abs_diff(poc)).map(|r| &r.picture);
-        for (c, plane) in picture.planes.iter_mut().enumerate() {
-            let (sx, sy) = if c == 0 { (1, 1) } else { self.sps.chroma.subsampling() };
-            let size = 1usize << self.sps.ctb_log2;
-            let (width, height) = (size / sx, size / sy);
-            for (ctb, &addr) in picture.slice_addr.iter().enumerate() {
-                if addr != NOT_DECODED {
-                    continue;
-                }
-                let x = ctb % picture.width_in_ctbs * width;
-                let y = ctb / picture.width_in_ctbs * height;
-                let end = (x + width).min(plane.width);
-                for row in y..(y + height).min(plane.height) {
-                    let range = row * plane.width + x..row * plane.width + end;
-                    match source {
-                        Some(p) => {
-                            plane.data[range.clone()].copy_from_slice(&p.planes[c].data[range]);
-                        }
-                        None => plane.data[range].fill(1 << (self.sps.bit_depth(c) - 1)),
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn to_frame(picture: &Picture) -> Frame {
-    let sps = &*picture.sps;
-    let [left, right, top, bottom] = sps.window;
-    let width = sps.width - left - right;
-    let height = sps.height - top - bottom;
-    let planes = picture.planes.iter().enumerate().map(|(c, plane)| {
-        let (sx, sy) = if c == 0 { (1, 1) } else { sps.chroma.subsampling() };
-        plane.crop(left / sx, top / sy, width / sx, height / sy)
-    });
-    Frame {
-        width,
-        height,
-        chroma: sps.chroma,
-        bit_depth_luma: sps.bit_depth_luma,
-        bit_depth_chroma: sps.bit_depth_chroma,
-        planes: planes.collect(),
-        poc: picture.poc,
-        timestamp: picture.timestamp,
-        key: picture.key,
-        damaged: picture.damaged.is_some(),
-        hash: picture.hash,
-        color: sps.color,
-        hdr: picture.hdr,
-        chroma_location: sps.chroma_loc,
+        Ok(refs)
     }
 }

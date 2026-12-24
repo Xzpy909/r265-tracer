@@ -18,26 +18,36 @@ const TC: [u8; 54] = [
     2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
 ];
 
-pub(crate) fn filter(pic: &mut Picture, sps: &Sps, pps: &Pps) {
-    if pic.slices.iter().all(|s| s.deblocking_disabled) {
-        return;
-    }
+/// Filters the edges in the next row of coding tree blocks, including the one
+/// to the row above.
+pub(crate) fn filter_row(pic: &mut Picture, sps: &Sps, pps: &Pps) {
+    let row = pic.filtered_rows;
+    pic.filtered_rows += 1;
+    let height = 1 << (pic.ctb_log2 - 2);
+    let rows = row * height..((row + 1) * height).min(pic.height4);
     // The planes are taken out so that the block data stays readable.
     let mut planes = std::mem::take(&mut pic.planes);
     for (c, plane) in planes.iter_mut().enumerate() {
+        let sy = if c == 0 { 1 } else { sps.chroma.subsampling().1 };
+        let end = (rows.end * 4 / sy) * plane.width;
+        pic.unfiltered[c].clear();
+        pic.unfiltered[c].extend_from_slice(&plane.data[end - plane.width..end]);
         for vertical in [true, false] {
-            filter_edges(pic, sps, pps, c, vertical, &mut plane.data, plane.width);
+            filter_edges(pic, sps, pps, c, vertical, rows.clone(), &mut plane.data, plane.width);
         }
     }
     pic.planes = planes;
 }
 
+/// Filters the vertical or horizontal edges in some rows of 4x4 units.
+#[allow(clippy::too_many_arguments)]
 fn filter_edges(
     pic: &Picture,
     sps: &Sps,
     pps: &Pps,
     c: usize,
     vertical: bool,
+    rows: std::ops::Range<usize>,
     data: &mut [u16],
     stride: usize,
 ) {
@@ -51,7 +61,7 @@ fn filter_edges(
     let (across, along) = if vertical { (1, stride) } else { (stride, 1) };
     let lines = if vertical { 4 / sy } else { 4 / sx };
 
-    for uy in (0..pic.height4).step_by(grid_y) {
+    for uy in rows.step_by(grid_y) {
         for ux in (0..pic.stride4).step_by(grid_x) {
             let q_unit = uy * pic.stride4 + ux;
             let strength = edges[q_unit] as i32;

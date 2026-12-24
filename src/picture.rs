@@ -2,11 +2,10 @@
 //! (prediction, deblocking, SAO) look up.
 
 use crate::cabac::Contexts;
-use crate::hash::PictureHash;
 use crate::motion::Motion;
 use crate::params::{CtbLayout, Sps};
 use crate::slice::SliceHeader;
-use crate::{HashCheck, Hdr, Plane};
+use crate::Plane;
 use std::sync::Arc;
 
 pub(crate) const NOT_DECODED: u32 = u32::MAX;
@@ -32,18 +31,12 @@ pub(crate) struct Sao {
 pub(crate) struct Picture {
     pub sps: Arc<Sps>,
     pub poc: i32,
-    /// Attached by the caller of the decoder.
-    pub timestamp: Option<i64>,
-    /// Whether decoding can start here.
-    pub key: bool,
-    pub hdr: Hdr,
-    /// If the picture is not as the encoder intended: number in decoding
-    /// order of the latest picture whose loss or damage has an effect on it.
-    pub damaged: Option<u64>,
-    pub hash: HashCheck,
-    /// Hash from the stream, until it has been compared.
-    pub hash_expected: Option<PictureHash>,
     pub planes: Vec<Plane>,
+    /// Number of CTB rows that have gone through the deblocking filter.
+    pub filtered_rows: usize,
+    /// Last row of samples of the latest of them for each plane, as it was
+    /// before. Intra prediction in the next CTB row needs it.
+    pub unfiltered: [Vec<u16>; 3],
     pub ctb_log2: u32,
     pub width_in_ctbs: usize,
     /// Width in 4x4 units.
@@ -91,13 +84,9 @@ impl Picture {
         Picture {
             sps: sps.clone(),
             poc,
-            timestamp: None,
-            key: false,
-            hdr: Hdr::default(),
-            damaged: None,
-            hash: HashCheck::None,
-            hash_expected: None,
             planes,
+            filtered_rows: 0,
+            unfiltered: Default::default(),
             ctb_log2: sps.ctb_log2,
             width_in_ctbs: sps.width_in_ctbs(),
             stride4,
@@ -121,32 +110,6 @@ impl Picture {
         }
     }
 
-    /// A grey picture that stands in for a missing reference (8.3.3).
-    pub fn grey(sps: &Arc<Sps>, poc: i32) -> Picture {
-        let mut picture = Picture::new(sps, poc);
-        for (c, plane) in picture.planes.iter_mut().enumerate() {
-            plane.data.fill(1 << (sps.bit_depth(c) - 1));
-        }
-        picture.release_block_data();
-        picture
-    }
-
-    /// Frees what is not needed once the picture is only a reference.
-    pub fn release_block_data(&mut self) {
-        self.decoded = Vec::new();
-        self.intra_mode = Vec::new();
-        self.skipped = Vec::new();
-        self.coded = Vec::new();
-        self.cu_depth = Vec::new();
-        self.qp = Vec::new();
-        self.keep = Vec::new();
-        self.edge_left = Vec::new();
-        self.edge_top = Vec::new();
-        self.slice_addr = Vec::new();
-        self.sao = Vec::new();
-        self.wavefront_contexts = None;
-    }
-
     /// Makes a CTB count as missing after an error in it, so that nothing
     /// refers to what has been decoded of it.
     pub fn discard_ctb(&mut self, ctb: usize) {
@@ -164,13 +127,6 @@ impl Picture {
         Self::fill_rect(&mut self.edge_left, stride4, x, y, width, height, 0);
         Self::fill_rect(&mut self.edge_top, stride4, x, y, width, height, 0);
         self.sao[ctb] = Default::default();
-    }
-
-    /// Whether pictures with this SPS can refer to this one.
-    pub fn matches(&self, sps: &Sps) -> bool {
-        let own = &*self.sps;
-        (own.width, own.height, own.chroma, own.bit_depth_luma, own.bit_depth_chroma)
-            == (sps.width, sps.height, sps.chroma, sps.bit_depth_luma, sps.bit_depth_chroma)
     }
 
     /// Index of the 4x4 unit that contains a luma sample.

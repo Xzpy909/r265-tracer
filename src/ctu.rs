@@ -11,8 +11,8 @@ use crate::picture::{Picture, Sao, SaoMode, NOT_DECODED};
 use crate::residual::{self, ResidualParams};
 use crate::slice::{SliceHeader, SliceType};
 use crate::transform::Precision;
+use crate::work::RefLists;
 use crate::{transform, ChromaFormat};
-use std::sync::Arc;
 
 /// State that a dependent slice segment takes over from the one before it.
 pub(crate) struct Carry {
@@ -111,26 +111,28 @@ pub(crate) struct SliceDecoder<'a> {
     /// Residual of the last luma block, if chroma may be predicted from it.
     luma_residual: Vec<i32>,
     /// Reference picture lists.
-    refs: &'a [Vec<Arc<Picture>>; 2],
+    refs: &'a RefLists,
     scratch: Scratch,
 }
 
 impl<'a> SliceDecoder<'a> {
-    /// Decodes one slice segment. `data` is its unescaped payload.
+    /// Decodes one slice segment. `data` is its unescaped payload. `row_done`
+    /// is called when a CTB on the right edge of the picture is complete.
     #[allow(clippy::too_many_arguments)]
     pub fn decode(
         sps: &'a Sps,
         pps: &'a Pps,
         layout: &'a CtbLayout,
         header: &'a SliceHeader,
-        refs: &'a [Vec<Arc<Picture>>; 2],
+        refs: &'a RefLists,
         pic: &'a mut Picture,
         data: &'a [u8],
         carry: Option<Carry>,
+        row_done: &mut dyn FnMut(&mut Picture),
     ) -> Result<Carry> {
         let cabac = Cabac::new(data, header.data_offset);
         let mut decoder = Self::new(sps, pps, layout, header, refs, pic, cabac, carry)?;
-        decoder.slice_data()
+        decoder.slice_data(row_done)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -139,7 +141,7 @@ impl<'a> SliceDecoder<'a> {
         pps: &'a Pps,
         layout: &'a CtbLayout,
         header: &'a SliceHeader,
-        refs: &'a [Vec<Arc<Picture>>; 2],
+        refs: &'a RefLists,
         pic: &'a mut Picture,
         cabac: Cabac<'a>,
         carry: Option<Carry>,
@@ -181,7 +183,7 @@ impl<'a> SliceDecoder<'a> {
     }
 
     /// slice_segment_data()
-    pub fn slice_data(&mut self) -> Result<Carry> {
+    pub fn slice_data(&mut self, row_done: &mut dyn FnMut(&mut Picture)) -> Result<Carry> {
         let first_ts = self.layout.rs_to_ts[self.header.segment_addr] as usize;
         let width = self.pic.width_in_ctbs;
         let slice_index = self.pic.slices.len() as u32 - 1;
@@ -227,6 +229,9 @@ impl<'a> SliceDecoder<'a> {
                 && (self.layout.starts_tile_column[rx] || self.layout.starts_tile_column[rx - 1])
             {
                 self.pic.wavefront_contexts = Some(Box::new(self.ctx));
+            }
+            if rx + 1 == width {
+                row_done(self.pic);
             }
             ts += 1;
             if end_of_segment {
@@ -1183,6 +1188,15 @@ impl<'a> SliceDecoder<'a> {
         let (sx, sy) = if c == 0 { (1, 1) } else { self.sps.chroma.subsampling() };
         let plane = &self.pic.planes[c];
         let (data, stride) = (&plane.data[..], plane.width);
+        // The row above may have been filtered already.
+        let ctb_row = (y * sy) >> self.sps.ctb_log2;
+        let above = if y == 0 {
+            &[]
+        } else if y * sy == ctb_row << self.sps.ctb_log2 && self.pic.filtered_rows == ctb_row {
+            &self.pic.unfiltered[c][..]
+        } else {
+            &data[(y - 1) * stride..][..stride]
+        };
         let corner = 2 * size;
         let end = 4 * size + 1;
         // Samples of this component that one 4x4 luma unit covers.
@@ -1221,7 +1235,7 @@ impl<'a> SliceDecoder<'a> {
         }
         let available = usable(lx - 1, ly - 1);
         if available {
-            out[corner] = data[(y - 1) * stride + x - 1];
+            out[corner] = above[x - 1];
         }
         supply(out, corner, corner + 1, available);
         for unit in 0..corner / step_x {
@@ -1229,8 +1243,7 @@ impl<'a> SliceDecoder<'a> {
             let available = usable(lx + (left * sx) as isize, ly - 1);
             let (from, to) = (corner + 1 + left, corner + 1 + left + step_x);
             if available {
-                let start = (y - 1) * stride + x + left;
-                out[from..to].copy_from_slice(&data[start..start + step_x]);
+                out[from..to].copy_from_slice(&above[x + left..][..step_x]);
             }
             supply(out, from, to, available);
         }

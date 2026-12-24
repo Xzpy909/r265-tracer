@@ -71,8 +71,10 @@ files and zlib compression in MKV files. Of an MP4 edit list, only the start
 delay and a single part count. Of scalable and multiview streams only the base
 layer is decoded.
 
-The code is not optimized yet and uses one thread. The
-[milestones](https://github.com/Xzpy909/r265-tracer/milestones) show what
+`Options::threads` lets several threads work, each on a different picture. The
+frames are the same, but come a few pictures later. On four cores of a 2.1 GHz
+server, 1080p streams run at about 90 to 120 frames per second, and at 30 to 50 with
+one thread. The [milestones](https://github.com/Xzpy909/r265-tracer/milestones) show what
 comes next.
 
 ## Tests

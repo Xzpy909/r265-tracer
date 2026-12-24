@@ -1,8 +1,8 @@
 //! Picture hashes that streams can carry in SEI messages (H.265 D.3.19).
 
 use crate::error::Result;
-use crate::picture::Picture;
-use crate::{sei, Plane};
+use crate::reference::RefPicture;
+use crate::sei;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hash {
@@ -37,22 +37,31 @@ pub(crate) fn parse_sei(data: &[u8], planes: usize) -> Result<Option<PictureHash
 }
 
 impl PictureHash {
-    pub fn matches(&self, picture: &Picture) -> bool {
-        picture.planes.iter().enumerate().zip(&self.0).all(|((c, plane), hash)| {
+    pub fn matches(&self, picture: &RefPicture) -> bool {
+        self.0[..picture.sps.chroma.planes()].iter().enumerate().all(|(c, hash)| {
             let wide = picture.sps.bit_depth(c) > 8;
             match hash {
-                Hash::Md5(expected) => plane_md5(plane, wide) == *expected,
-                Hash::Crc(expected) => crc(plane, wide) == *expected,
-                Hash::Checksum(expected) => checksum(plane, wide) == *expected,
+                Hash::Md5(expected) => plane_md5(picture, c, wide) == *expected,
+                Hash::Crc(expected) => crc(picture, c, wide) == *expected,
+                Hash::Checksum(expected) => checksum(picture, c, wide) == *expected,
             }
         })
     }
 }
 
-fn plane_md5(plane: &Plane, wide: bool) -> [u8; 16] {
+fn for_each_row(picture: &RefPicture, c: usize, mut action: impl FnMut(usize, &[u16])) {
+    let mut row = Vec::new();
+    for y in 0..picture.plane_height(c) {
+        row.clear();
+        picture.copy_row(c, y, 0..picture.plane_width(c), &mut row);
+        action(y, &row);
+    }
+}
+
+fn plane_md5(picture: &RefPicture, c: usize, wide: bool) -> [u8; 16] {
     let mut md5 = Md5::new();
     let mut bytes = Vec::new();
-    for row in plane.data.chunks(plane.width) {
+    for_each_row(picture, c, |_, row| {
         bytes.clear();
         if wide {
             bytes.extend(row.iter().flat_map(|v| v.to_le_bytes()));
@@ -60,11 +69,11 @@ fn plane_md5(plane: &Plane, wide: bool) -> [u8; 16] {
             bytes.extend(row.iter().map(|&v| v as u8));
         }
         md5.update(&bytes);
-    }
+    });
     md5.finish()
 }
 
-fn crc(plane: &Plane, wide: bool) -> u16 {
+fn crc(picture: &RefPicture, c: usize, wide: bool) -> u16 {
     let mut crc = 0xffffu32;
     let mut push = |byte: u32, bits: u32| {
         for i in (0..bits).rev() {
@@ -73,19 +82,21 @@ fn crc(plane: &Plane, wide: bool) -> u16 {
             crc ^= top * 0x1021;
         }
     };
-    for &v in &plane.data {
-        push(v as u32 & 255, 8);
-        if wide {
-            push(v as u32 >> 8, 8);
+    for_each_row(picture, c, |_, row| {
+        for &v in row {
+            push(v as u32 & 255, 8);
+            if wide {
+                push(v as u32 >> 8, 8);
+            }
         }
-    }
+    });
     push(0, 16);
     crc as u16
 }
 
-fn checksum(plane: &Plane, wide: bool) -> u32 {
+fn checksum(picture: &RefPicture, c: usize, wide: bool) -> u32 {
     let mut sum = 0u32;
-    for (y, row) in plane.data.chunks(plane.width).enumerate() {
+    for_each_row(picture, c, |y, row| {
         for (x, &v) in row.iter().enumerate() {
             let mask = ((x & 255) ^ (y & 255) ^ (x >> 8) ^ (y >> 8)) as u32;
             sum = sum.wrapping_add(v as u32 & 255 ^ mask);
@@ -93,7 +104,7 @@ fn checksum(plane: &Plane, wide: bool) -> u32 {
                 sum = sum.wrapping_add(v as u32 >> 8 ^ mask);
             }
         }
-    }
+    });
     sum
 }
 

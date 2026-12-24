@@ -2,9 +2,9 @@
 
 use crate::motion::{Block, Motion};
 use crate::picture::Picture;
+use crate::reference::{RefPicture, Samples};
 use crate::slice::SliceHeader;
-use crate::Plane;
-use std::sync::Arc;
+use crate::work::RefLists;
 
 const LUMA: [[i16; 8]; 4] = [
     [0, 0, 0, 64, 0, 0, 0, 0],
@@ -91,14 +91,14 @@ impl Scratch {
 /// Predicts all components of an inter block.
 pub(crate) fn predict(
     pic: &mut Picture,
-    refs: &[Vec<Arc<Picture>>; 2],
+    refs: &RefLists,
     header: &SliceHeader,
     block: &Block,
     motion: &Motion,
     scratch: &mut Scratch,
 ) {
     let sps = pic.sps.clone();
-    for c in 0..pic.planes.len() {
+    'components: for c in 0..pic.planes.len() {
         let (sx, sy) = if c == 0 { (1, 1) } else { sps.chroma.subsampling() };
         let (width, height) = (block.width / sx, block.height / sy);
         let (x, y) = (block.x / sx, block.y / sy);
@@ -108,21 +108,29 @@ pub(crate) fn predict(
             if !motion.uses(l) {
                 continue;
             }
-            let plane = &refs[l][motion.ref_idx[l] as usize].planes[c];
+            let reference = &*refs[l][motion.ref_idx[l] as usize];
             let (mx, my) = (motion.mv[l].0 as i32, motion.mv[l].1 as i32);
-            let Scratch { source, rows, predictions } = scratch;
-            let out = &mut predictions[l][..padded * height];
             // Vectors count quarter luma samples, so the unit is finer in
             // subsampled planes. The chroma filters are for eighths.
             let (shift_x, shift_y) = (1 + sx as u32, 1 + sy as u32);
             let at = (x as isize + (mx >> shift_x) as isize, y as isize + (my >> shift_y) as isize);
             let fraction = |v: i32, shift: u32| (v & ((1 << shift) - 1)) as usize;
             let (fx, fy) = (fraction(mx, shift_x), fraction(my, shift_y));
+            if (fx, fy) == (0, 0) && header.weights.is_none() && !motion.uses(1 - l) {
+                // Nothing to calculate.
+                let plane = &mut pic.planes[c];
+                let stride = plane.width;
+                let rows = plane.data[y * stride + x..].chunks_mut(stride).take(height);
+                gather(reference, c, at, width, rows.map(|row| &mut row[..width]));
+                continue 'components;
+            }
             // Chroma filters are for eighths in any case.
             let scale = |f: usize, shift: u32| if c == 0 { f } else { f << (3 - shift) };
             let fractions = (scale(fx, shift_x), scale(fy, shift_y));
             let size = (padded, height);
-            interpolate(plane, c == 0, at, size, fractions, bit_depth, source, rows, out);
+            let Scratch { source, rows, predictions } = scratch;
+            let out = &mut predictions[l][..padded * height];
+            interpolate(reference, c, at, size, fractions, bit_depth, source, rows, out);
         }
 
         let plane = &mut pic.planes[c];
@@ -210,8 +218,8 @@ fn put(row: &mut [u16], values: impl Fn(usize) -> [u16; LANES]) {
 /// is a multiple of `LANES`.
 #[allow(clippy::too_many_arguments)]
 fn interpolate(
-    plane: &Plane,
-    is_luma: bool,
+    reference: &RefPicture,
+    c: usize,
     (x, y): (isize, isize),
     (width, height): (usize, usize),
     (horizontal, vertical): (usize, usize),
@@ -220,6 +228,7 @@ fn interpolate(
     rows: &mut [i16],
     out: &mut [i16],
 ) {
+    let is_luma = c == 0;
     // Samples that the filters need on the left and above.
     let taps = if is_luma { 8 } else { 4 };
     let lead = |fraction: usize| if fraction > 0 { taps / 2 - 1 } else { 0 };
@@ -227,42 +236,98 @@ fn interpolate(
     let (x, y) = (x - lead(horizontal) as isize, y - lead(vertical) as isize);
     let (full_width, full_height) = (width + extend(horizontal), height + extend(vertical));
 
-    let inside = x >= 0
-        && y >= 0
-        && x as usize + full_width <= plane.width
-        && y as usize + full_height <= plane.height;
-    let (src, stride) = if inside {
-        (&plane.data[y as usize * plane.width + x as usize..], plane.width)
-    } else {
-        let (last_x, last_y) = (plane.width as isize - 1, plane.height as isize - 1);
-        for (row, line) in source.chunks_exact_mut(full_width).take(full_height).enumerate() {
-            let from = (y + row as isize).clamp(0, last_y) as usize * plane.width;
-            for (column, d) in line.iter_mut().enumerate() {
-                *d = plane.data[from + (x + column as isize).clamp(0, last_x) as usize];
+    let stride = reference.plane_width(c);
+    let band_log2 = reference.band_height_log2(c);
+    let (last_x, last_y) = (stride as isize - 1, reference.plane_height(c) as isize - 1);
+    let bottom = y + full_height as isize - 1;
+    let inside = x >= 0 && x + full_width as isize - 1 <= last_x;
+    let shift = bit_depth - 8;
+    let filters = (is_luma, horizontal, vertical);
+    if inside && y >= 0 && bottom <= last_y && y >> band_log2 == bottom >> band_log2 {
+        let (x, y) = (x as usize, y as usize);
+        let start = (y & ((1 << band_log2) - 1)) * stride + x;
+        match &reference.band(y >> band_log2).planes[c] {
+            Samples::Bytes(bytes) => {
+                filter(&bytes[start..], stride, width, height, filters, shift, rows, out)
+            }
+            Samples::Words(words) => {
+                filter(&words[start..], stride, width, height, filters, shift, rows, out)
             }
         }
-        (&*source, full_width)
-    };
+        return;
+    }
+    // Blocks that reach into another band or over the edge are collected.
+    let lines = source.chunks_exact_mut(full_width).take(full_height);
+    gather(reference, c, (x, y), full_width, lines);
+    filter(source, full_width, width, height, filters, shift, rows, out);
+}
 
-    let shift = bit_depth - 8;
-    let input = src.chunks(stride);
+/// Copies a block of samples from a finished picture. Those over the edge are
+/// like the nearest inside.
+fn gather<'a>(
+    reference: &RefPicture,
+    c: usize,
+    (x, y): (isize, isize),
+    width: usize,
+    lines: impl Iterator<Item = &'a mut [u16]>,
+) {
+    let stride = reference.plane_width(c);
+    let band_log2 = reference.band_height_log2(c);
+    let (last_x, last_y) = (stride as isize - 1, reference.plane_height(c) as isize - 1);
+    let inside = x >= 0 && x + width as isize - 1 <= last_x;
+    for (line, y) in lines.zip(y..) {
+        let y = y.clamp(0, last_y) as usize;
+        let start = (y & ((1 << band_log2) - 1)) * stride;
+        match &reference.band(y >> band_log2).planes[c] {
+            Samples::Bytes(bytes) => gather_row(&bytes[start..][..stride], x, inside, line),
+            Samples::Words(words) => gather_row(&words[start..][..stride], x, inside, line),
+        }
+    }
+}
+
+fn gather_row<T: Input>(row: &[T], x: isize, inside: bool, line: &mut [u16]) {
+    if inside {
+        for (d, v) in line.iter_mut().zip(&row[x as usize..]) {
+            *d = v.value() as u16;
+        }
+    } else {
+        for (d, x) in line.iter_mut().zip(x..) {
+            *d = row[x.clamp(0, row.len() as isize - 1) as usize].value() as u16;
+        }
+    }
+}
+
+/// Applies the filters for the fractions to a block whose samples have 8 bits
+/// and `shift` more.
+#[allow(clippy::too_many_arguments)]
+fn filter<T: Input>(
+    src: &[T],
+    stride: usize,
+    width: usize,
+    height: usize,
+    (is_luma, horizontal, vertical): (bool, usize, usize),
+    shift: u32,
+    rows: &mut [i16],
+    out: &mut [i16],
+) {
     match (horizontal, vertical) {
         (0, 0) => {
-            for (line, row) in out.chunks_exact_mut(width).zip(input) {
-                for (d, &v) in line.iter_mut().zip(row) {
-                    *d = (v << (14 - bit_depth)) as i16;
+            for (line, row) in out.chunks_exact_mut(width).zip(src.chunks(stride)) {
+                for (d, v) in line.iter_mut().zip(row) {
+                    *d = v.value() << (6 - shift);
                 }
             }
         }
         (fraction, 0) => {
-            with_filter!(is_luma, fraction, filter_rows(input, out, width, shift))
+            with_filter!(is_luma, fraction, filter_rows(src, stride, out, width, shift))
         }
         (0, fraction) => {
             with_filter!(is_luma, fraction, filter_columns(src, stride, out, width, shift))
         }
         (first, second) => {
-            let rows = &mut rows[..width * full_height];
-            with_filter!(is_luma, first, filter_rows(input, rows, width, shift));
+            let extra = if is_luma { 7 } else { 3 };
+            let rows = &mut rows[..width * (height + extra)];
+            with_filter!(is_luma, first, filter_rows(src, stride, rows, width, shift));
             let rows = &*rows;
             with_filter!(is_luma, second, filter_columns(rows, width, out, width, 6));
         }
@@ -272,6 +337,13 @@ fn interpolate(
 /// Sample types that filters read.
 trait Input: Copy + Default {
     fn value(self) -> i16;
+}
+
+impl Input for u8 {
+    #[inline(always)]
+    fn value(self) -> i16 {
+        self as i16
+    }
 }
 
 impl Input for u16 {
@@ -312,13 +384,14 @@ fn apply<T: Input, F: Filter>(shift: u32, input: impl Fn(usize) -> [T; LANES]) -
     sum.map(|s| (s >> shift) as i16)
 }
 
-fn filter_rows<'a, I: Iterator<Item = &'a [u16]>, F: Filter>(
-    input: I,
+fn filter_rows<T: Input, F: Filter>(
+    src: &[T],
+    stride: usize,
     out: &mut [i16],
     width: usize,
     shift: u32,
 ) {
-    for (line, row) in out.chunks_exact_mut(width).zip(input) {
+    for (line, row) in out.chunks_exact_mut(width).zip(src.chunks(stride)) {
         let row = &row[..width + F::TAPS.len() - 1];
         for (n, d) in line.chunks_exact_mut(LANES).enumerate() {
             d.copy_from_slice(&apply::<_, F>(shift, |k| group(row, n * LANES + k)));

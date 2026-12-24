@@ -3,19 +3,43 @@
 use crate::params::{CtbLayout, Pps, Sps};
 use crate::picture::{Picture, Sao, SaoMode};
 
-pub(crate) fn filter(pic: &mut Picture, sps: &Sps, pps: &Pps, layout: &CtbLayout) {
-    for c in 0..pic.planes.len() {
-        if pic.sao.iter().all(|s| s[c].mode == SaoMode::Off) {
+/// Puts a filtered row of coding tree blocks into `out`. The rows above and
+/// below must have gone through the deblocking filter.
+pub(crate) fn filter_row(
+    pic: &Picture,
+    sps: &Sps,
+    pps: &Pps,
+    layout: &CtbLayout,
+    c: usize,
+    row: usize,
+    out: &mut Vec<u16>,
+) {
+    let (sx, sy) = if c == 0 { (1, 1) } else { sps.chroma.subsampling() };
+    let plane = &pic.planes[c];
+    let size = 1usize << sps.ctb_log2;
+    let (ctb_width, ctb_height) = (size / sx, size / sy);
+    let y = row * ctb_height;
+    let height = ctb_height.min(plane.height - y);
+    out.clear();
+    out.extend_from_slice(&plane.data[y * plane.width..][..height * plane.width]);
+    for column in 0..pic.width_in_ctbs {
+        let ctb = row * pic.width_in_ctbs + column;
+        let sao = pic.sao[ctb][c];
+        if sao.mode == SaoMode::Off {
             continue;
         }
-        let source = pic.planes[c].data.clone();
-        for ctb in 0..pic.sao.len() {
-            let sao = pic.sao[ctb][c];
-            if sao.mode != SaoMode::Off {
-                filter_ctb(pic, sps, pps, layout, c, ctb, sao, &source);
-            }
-        }
+        let x = column * ctb_width;
+        let area = Area { x, y, width: ctb_width.min(plane.width - x), height };
+        filter_ctb(pic, sps, pps, layout, c, ctb, sao, &area, &mut out[x..]);
     }
+}
+
+/// Position and size of a coding tree block in samples of a plane.
+struct Area {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
 }
 
 /// Whether samples of CTB `current` may be compared with those of the CTB
@@ -46,48 +70,39 @@ fn usable(
     pps.loop_filter_across_tiles || layout.tile_id[other] == layout.tile_id[current]
 }
 
+/// Filters one coding tree block of which `out` holds a copy.
 #[allow(clippy::too_many_arguments)]
 fn filter_ctb(
-    pic: &mut Picture,
+    pic: &Picture,
     sps: &Sps,
     pps: &Pps,
     layout: &CtbLayout,
     c: usize,
     ctb: usize,
     sao: Sao,
-    source: &[u16],
+    area: &Area,
+    out: &mut [u16],
 ) {
-    let (sx, sy) = if c == 0 { (1, 1) } else { sps.chroma.subsampling() };
     let bit_depth = sps.bit_depth(c);
-    let max = (1i32 << bit_depth) - 1;
-    let ctb_size = 1usize << sps.ctb_log2;
+    let max = (1i16 << bit_depth) - 1;
+    let source = &pic.planes[c].data[..];
     let stride = pic.planes[c].width;
-    let x0 = (ctb % pic.width_in_ctbs) * ctb_size / sx;
-    let y0 = (ctb / pic.width_in_ctbs) * ctb_size / sy;
-    let width = (ctb_size / sx).min(stride - x0);
-    let height = (ctb_size / sy).min(pic.planes[c].height - y0);
+    let &Area { x: x0, y: y0, width, height } = area;
+    let rows = out.chunks_mut(stride).map(|row| &mut row[..width]);
 
     match sao.mode {
         SaoMode::Off => {}
         SaoMode::Band(position) => {
-            let mut table = [0i32; 32];
-            for (k, &offset) in sao.offsets.iter().enumerate() {
-                table[(position as usize + k) & 31] = offset as i32;
-            }
-            let data = &mut pic.planes[c].data;
-            for y in y0..y0 + height {
-                for d in &mut data[y * stride + x0..][..width] {
-                    let offset = table[(*d >> (bit_depth - 5)) as usize & 31];
-                    *d = (*d as i32 + offset).clamp(0, max) as u16;
+            for row in rows {
+                for d in row {
+                    let band = (*d >> (bit_depth - 5)).wrapping_sub(position as u16) & 31;
+                    *d = (*d as i16 + choose(sao.offsets, band)).clamp(0, max) as u16;
                 }
             }
         }
         SaoMode::Edge(class) => {
             let (dx, dy): (isize, isize) = [(1, 0), (0, 1), (1, 1), (-1, 1)][class as usize & 3];
-            let step = dy * stride as isize + dx;
-            // Indexed by the sum of the two comparisons plus 2.
-            let o = sao.offsets.map(i32::from);
-            let table = [o[0], o[1], 0, o[2], o[3]];
+            let step = (dy * stride as isize + dx) as usize;
             let mut allowed = [[true; 3]; 3];
             for (j, row) in allowed.iter_mut().enumerate() {
                 for (i, flag) in row.iter_mut().enumerate() {
@@ -105,38 +120,75 @@ fn filter_ctb(
                     1
                 }
             };
-            let data = &mut pic.planes[c].data;
-            for y in 0..height {
-                let row = (y0 + y) * stride + x0;
+            for (y, row) in rows.enumerate() {
+                let start = (y0 + y) * stride + x0;
                 let y = y as isize;
-                let permitted = |x: isize| {
+                let permitted = |x: usize| {
+                    let x = x as isize;
                     allowed[side(y + dy, height)][side(x + dx, width)]
                         && allowed[side(y - dy, height)][side(x - dx, width)]
                 };
-                let inner = permitted(1.min(width as isize - 1));
-                for x in 0..width {
-                    let ok = if x == 0 || x == width - 1 { permitted(x as isize) } else { inner };
-                    if !ok {
-                        continue;
+                // Coding tree blocks are at least 8 samples wide, but the
+                // last one may be cut to 4 samples of a chroma plane.
+                let first = !permitted(0) as usize;
+                let last = width - !permitted(width - 1) as usize;
+                if !permitted(1) {
+                    // Only the corners may still have neighbours.
+                    for x in [0, width - 1] {
+                        if permitted(x) {
+                            edge_row(&mut row[x..=x], source, start + x, step, sao.offsets, max);
+                        }
                     }
-                    let at = row + x;
-                    let v = source[at] as i32;
-                    let a = source[(at as isize - step) as usize] as i32;
-                    let b = source[(at as isize + step) as usize] as i32;
-                    let index = (v - a).signum() + (v - b).signum() + 2;
-                    data[at] = (v + table[index as usize]).clamp(0, max) as u16;
+                    continue;
                 }
+                edge_row(&mut row[first..last], source, start + first, step, sao.offsets, max);
             }
         }
     }
 
     if pic.any_keep {
-        for y in y0..y0 + height {
-            for x in x0..x0 + width {
+        let (sx, sy) = if c == 0 { (1, 1) } else { sps.chroma.subsampling() };
+        for (y, row) in (y0..y0 + height).zip(out.chunks_mut(stride)) {
+            for (x, d) in (x0..x0 + width).zip(row) {
                 if pic.keep[pic.unit(x * sx, y * sy)] {
-                    pic.planes[c].data[y * stride + x] = source[y * stride + x];
+                    *d = source[y * stride + x];
                 }
             }
         }
+    }
+}
+
+/// The offset with an index, or 0. Compilers can vectorize this, unlike
+/// access to a table.
+#[inline(always)]
+fn choose(offsets: [i16; 4], index: u16) -> i16 {
+    let mut offset = 0;
+    for (i, &o) in offsets.iter().enumerate() {
+        offset |= if index == i as u16 { o } else { 0 };
+    }
+    offset
+}
+
+/// Filters samples from `start` on by comparing each with those `step` before
+/// and after it.
+fn edge_row(
+    row: &mut [u16],
+    source: &[u16],
+    start: usize,
+    step: usize,
+    offsets: [i16; 4],
+    max: i16,
+) {
+    let width = row.len();
+    let before = &source[start - step..][..width];
+    let after = &source[start + step..][..width];
+    for ((d, &a), &b) in row.iter_mut().zip(before).zip(after) {
+        let v = *d as i16;
+        let sign = |other: u16| (v > other as i16) as i16 - (v < other as i16) as i16;
+        // Sums of -2, -1, 1 and 2 have offsets.
+        let sum = sign(a) + sign(b);
+        let index = if sum > 0 { sum + 1 } else { sum + 2 };
+        let offset = if sum == 0 { 0 } else { choose(offsets, index as u16) };
+        *d = (v + offset).clamp(0, max) as u16;
     }
 }
