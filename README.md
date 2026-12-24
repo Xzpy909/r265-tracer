@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/r265-tracer-logo-dark.svg">
+    <img src="assets/r265-tracer-logo-light.svg" alt="r265-tracer" width="480">
+  </picture>
+</p>
+
 # r265-tracer
 
 H.265 (HEVC) video decoder in pure Rust. No dependencies, no unsafe code.
