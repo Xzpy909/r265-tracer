@@ -1,4 +1,4 @@
-use crate::container::Container;
+use crate::container::{Container, Packet};
 use crate::decoder::Decoder;
 use crate::error::{Error, Result};
 use crate::{Frame, Options};
@@ -20,6 +20,8 @@ pub struct Video<R> {
     decoder: Decoder,
     /// Time that a jump is heading for.
     target: Option<i64>,
+    /// Latest frame so far that is not later than the target.
+    nearest: Option<i64>,
     /// Frame to hand out next, unless a later one is nearer to the target.
     held: Option<Frame>,
     ended: bool,
@@ -35,6 +37,7 @@ impl<R: Read + Seek> Video<R> {
             container: Container::open(reader)?,
             decoder: Decoder::new(options),
             target: None,
+            nearest: None,
             held: None,
             ended: false,
             any_frame: false,
@@ -91,7 +94,8 @@ impl<R: Read + Seek> Video<R> {
     /// Goes to the frame that is on the screen at `time`, in nanoseconds: the
     /// next frame is the last one that does not start later.
     ///
-    /// This decodes all frames since the key frame before it. To jump faster
+    /// This decodes the frames since the key frame before it, except for those
+    /// that neither appear nor help others to be decoded. To jump faster
     /// but less exactly, use a [`Container`] and a [`Decoder`].
     pub fn seek(&mut self, time: i64) -> Result<()> {
         self.held = None;
@@ -99,6 +103,7 @@ impl<R: Read + Seek> Video<R> {
         self.container.seek(time)?;
         self.push_parameter_sets()?;
         self.target = Some(time);
+        self.nearest = None;
         self.ended = false;
         Ok(())
     }
@@ -111,9 +116,29 @@ impl<R: Read + Seek> Video<R> {
         Ok(())
     }
 
+    /// Whether a frame before the target can be left out: another one is
+    /// nearer to the target, and none refers to it.
+    fn is_superfluous(&mut self, packet: &Packet) -> bool {
+        let time = packet.timestamp;
+        if !self.target.is_some_and(|target| time <= target) || !self.container.is_shown(time) {
+            return false;
+        }
+        if self.nearest.is_some_and(|nearest| time < nearest) {
+            // Delimiters, filler and SEI messages do not matter.
+            let matters = |nal: &&[u8]| !matches!(nal[0] >> 1 & 63, 35 | 38..=40);
+            let mut nals = packet.nals().filter(matters).peekable();
+            return nals.peek().is_some() && nals.all(|nal| self.decoder.is_disposable(nal));
+        }
+        self.nearest = Some(time);
+        false
+    }
+
     fn decode_packet(&mut self) -> Result<()> {
         match self.container.next_packet() {
             Ok(Some(packet)) => {
+                if self.is_superfluous(&packet) {
+                    return Ok(());
+                }
                 self.decoder.set_timestamp(Some(packet.timestamp));
                 for nal in packet.nals() {
                     note(self.decoder.push_nal(nal), &mut self.problem)?;

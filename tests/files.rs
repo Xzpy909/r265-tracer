@@ -15,7 +15,12 @@ fn file(name: &str) -> Vec<u8> {
 }
 
 fn open(data: Vec<u8>) -> Result<Video<Cursor<Vec<u8>>>, Error> {
+    open_with(data, 1)
+}
+
+fn open_with(data: Vec<u8>, threads: usize) -> Result<Video<Cursor<Vec<u8>>>, Error> {
     let mut options = Options::default();
+    options.threads = threads;
     options.verify_hashes = true;
     Video::open(Cursor::new(data), options)
 }
@@ -54,8 +59,9 @@ fn all_kinds_of_files_hold_the_same_frames() {
 
 #[test]
 fn jumps_are_exact() {
-    for name in FILES.into_iter().chain(["clip_cut.mp4"]) {
-        let mut video = open(file(name)).unwrap();
+    let names = FILES.into_iter().chain(["clip_cut.mp4"]);
+    for (name, threads) in names.flat_map(|name| [(name, 1), (name, 3)]) {
+        let mut video = open_with(file(name), threads).unwrap();
         let all = frames(&mut video);
         let last = time(all.last().unwrap());
         // Backwards and to the same place twice.

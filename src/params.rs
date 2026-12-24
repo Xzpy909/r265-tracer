@@ -190,6 +190,7 @@ impl SpsTools {
 
 pub(crate) struct Sps {
     pub id: u32,
+    pub max_sub_layers: u32,
     pub chroma: ChromaFormat,
     pub width: usize,
     pub height: usize,
@@ -384,6 +385,7 @@ impl Sps {
         }
         Ok(Sps {
             id,
+            max_sub_layers,
             chroma,
             width,
             height,

@@ -891,7 +891,7 @@ fn write_picture(
         let mut decoder =
             SliceDecoder::new(sps, pps, layout, &header, refs, &mut pic, cabac, carry.take())
                 .unwrap();
-        let next = decoder.slice_data(&mut |_| ()).ok()?;
+        let next = decoder.slice_data(&mut |_| Ok(())).ok()?;
         let generator = decoder.cabac.generator.take().unwrap();
         assert_eq!(next.next_ts(), ts + ctbs);
         ts += ctbs;

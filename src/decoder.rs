@@ -9,6 +9,7 @@ use crate::slice::{self, RefInfo, SliceHeader, SliceType};
 use crate::work::{Condition, Pool, RefLists, Slice, Work};
 use crate::{hash, sei, Frame, Hdr, Options};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const RADL_N: u8 = 6;
@@ -18,6 +19,10 @@ const BLA_W_LP: u8 = 16;
 const IDR_W_RADL: u8 = 19;
 const IDR_N_LP: u8 = 20;
 const CRA: u8 = 21;
+
+/// Largest number of threads that the decoder chooses by itself. More bring
+/// little, as pictures wait for each other, but each takes memory.
+const MAX_AUTO_THREADS: usize = 8;
 
 /// How the current picture set uses a stored picture.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,7 +139,8 @@ impl Decoder {
     /// Creates a decoder.
     pub fn new(options: Options) -> Decoder {
         let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
-        let threads = if options.threads == 0 { cores() } else { options.threads };
+        let threads =
+            if options.threads == 0 { cores().min(MAX_AUTO_THREADS) } else { options.threads };
         Decoder {
             options,
             sps: BTreeMap::new(),
@@ -250,6 +256,9 @@ impl Decoder {
     ///
     /// Use this for seeking: then go on with the NAL units from a key frame.
     pub fn reset(&mut self) {
+        if let Some(pool) = &mut self.pool {
+            pool.cancel();
+        }
         self.current = None;
         self.stored.clear();
         self.ready.clear();
@@ -266,6 +275,19 @@ impl Decoder {
     pub fn set_timestamp(&mut self, timestamp: Option<i64>) {
         self.finish_picture();
         self.timestamp = timestamp;
+    }
+
+    /// Whether a NAL unit holds a slice of a picture that no other one refers
+    /// to, so that it can be left out.
+    pub(crate) fn is_disposable(&self, nal: &[u8]) -> bool {
+        let [first, second, ..] = nal else { return false };
+        let nal_type = first >> 1 & 63;
+        // Higher sub-layers may refer to pictures of these types. Streams
+        // rarely contain several SPSs, so take the largest number of them.
+        let highest = self.sps.values().map(|sps| sps.max_sub_layers).max();
+        nal_type < 16
+            && nal_type % 2 == 0
+            && highest.is_some_and(|layers| (second & 7) as u32 >= layers)
     }
 
     fn end_sequence(&mut self) {
@@ -564,15 +586,19 @@ impl Decoder {
         match state {
             State::Working(work) => work.finish(condition),
             State::Collecting(start, slices) => {
+                let pool = self.pool.get_or_insert_with(|| Pool::new(self.threads));
+                let cancelled = pool.cancelled();
                 let job = move || {
                     let mut work = start();
                     let mut condition = condition;
                     for slice in slices {
-                        condition.damaged |= work.decode_slice(slice).is_err();
+                        if cancelled.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        condition.damaged |= work.decode_slice(slice, &cancelled).is_err();
                     }
                     work.finish(condition);
                 };
-                let pool = self.pool.get_or_insert_with(|| Pool::new(self.threads));
                 pool.run(picture.clone(), Box::new(job));
             }
         }
@@ -641,7 +667,7 @@ impl Current {
         self.last_header = Some(header.clone());
         let slice = Slice { header, refs, data };
         match &mut self.state {
-            State::Working(work) => work.decode_slice(slice),
+            State::Working(work) => work.decode_slice(slice, &AtomicBool::new(false)),
             State::Collecting(_, slices) => {
                 slices.push(slice);
                 Ok(())
