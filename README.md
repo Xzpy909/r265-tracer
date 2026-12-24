@@ -76,9 +76,10 @@ frames are the same, but come a few pictures later. On four cores of a 2.1 GHz
 server, 1080p streams run at about 95 to 120 frames per second, and at 40 to
 55 with one thread. Each thread takes about as much memory as two pictures.
 
-On x86-64 processors with AVX2, the decoder uses vector instructions. These
-need `unsafe` code, all of which is in `src/simd.rs`. Other processors get safe
-code with the same results. To build without any `unsafe`, turn off the default
+The decoder uses vector instructions on x86-64 processors with AVX2 and, for
+8-bit video, on 64-bit ARM processors. These need `unsafe` code, all of which
+is in `src/simd.rs` and `src/simd/`. Other processors get safe code with the
+same results. To build without any `unsafe`, turn off the default
 features: `r265-tracer = { version = "0.1", default-features = false }`.
 
 ## Tests
