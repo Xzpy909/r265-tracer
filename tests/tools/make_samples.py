@@ -76,6 +76,44 @@ def encode(source, frames, pix_fmt, params):
     )  # fmt: skip
 
 
+def write_overshoot():
+    """Writes a stream in which interpolation goes far beyond the sample range.
+
+    The second picture is the first one filtered at half-sample positions. The
+    first has black and white samples where the filter has negative and positive
+    coefficients. Results then exceed 16 bits unless an offset is subtracted.
+    libde265 gets this wrong.
+    """
+    taps = [-1, 4, -11, 40, 40, -11, 4, -1]
+    width, height = 128, 64
+    first = [[255 * ((taps[x % 8] > 0) == (taps[y % 8] > 0)) for x in range(width)]
+             for y in range(height)]  # fmt: skip
+
+    def at(row, i):
+        return row[min(max(i, 0), len(row) - 1)]
+
+    def filtered(row):
+        return [sum(t * at(row, i + k - 3) for k, t in enumerate(taps)) for i in range(len(row))]
+
+    columns = zip(*map(filtered, first))
+    second = zip(*(
+        [min(max(((v >> 6) + 32) >> 6, 0), 255) for v in filtered(list(column))]
+        for column in columns
+    ))  # fmt: skip
+    chroma = bytes([128]) * (width * height // 2)
+    video = b"".join(b"".join(map(bytes, rows)) + chroma for rows in (first, second))
+    stream = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+         "-s", f"{width}x{height}", "-i", "-", "-c:v", "libx265", "-preset", "slow",
+         "-x265-params", X265_COMMON.replace("crf=32", "qp=12") + "bframes=0:me=full:subme=7",
+         "-f", "hevc", "-"],
+        input=video, check=True, capture_output=True,
+    ).stdout  # fmt: skip
+    path = DATA / "overshoot.hevc"
+    path.write_bytes(stream)
+    return path
+
+
 def write_files():
     """Writes the clip. A cut one starts at a picture that is no key frame."""
     clip = DATA / "clip.mp4"
@@ -124,6 +162,7 @@ def main():
         lines.append(f"{path.stem} {frame_count(path)} {fnv(output):016x}\n")
         return True
 
+    add(write_overshoot(), check=False)
     for name, arguments in X265.items():
         path = DATA / f"{name}.hevc"
         path.write_bytes(encode(*arguments))

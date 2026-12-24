@@ -3,6 +3,7 @@
 use crate::motion::{Block, Motion};
 use crate::picture::Picture;
 use crate::reference::{RefPicture, Samples};
+use crate::simd;
 use crate::slice::SliceHeader;
 use crate::work::RefLists;
 
@@ -66,11 +67,20 @@ const MARGIN: usize = 7;
 /// Samples are processed in groups of this size, which compilers turn into
 /// vector instructions. Blocks are padded to a multiple of it on the right.
 const LANES: usize = 8;
+/// Predictions are stored minus this. They have 14 bits, but filters can
+/// overshoot so far that some would not fit into 16 bits otherwise.
+const OFFSET: i32 = 1 << 13;
+
+/// Source samples of one block, of whichever type the reference picture has.
+struct Sources {
+    bytes: Vec<u8>,
+    words: Vec<u16>,
+}
 
 /// Buffers for the prediction of one block.
 pub(crate) struct Scratch {
-    /// Source samples of blocks that reach over the edge of the picture.
-    source: Vec<u16>,
+    /// Source samples of blocks that are not in one piece.
+    sources: Sources,
     /// Output of the horizontal filter.
     rows: Vec<i16>,
     /// Prediction from each list with 14 bits, padded to whole groups.
@@ -81,7 +91,7 @@ impl Scratch {
     pub fn new() -> Scratch {
         let extended = (MAX + MARGIN) * (MAX + MARGIN);
         Scratch {
-            source: vec![0; extended],
+            sources: Sources { bytes: vec![0; extended], words: vec![0; extended] },
             rows: vec![0; extended],
             predictions: [vec![0; MAX * MAX], vec![0; MAX * MAX]],
         }
@@ -128,9 +138,9 @@ pub(crate) fn predict(
             let scale = |f: usize, shift: u32| if c == 0 { f } else { f << (3 - shift) };
             let fractions = (scale(fx, shift_x), scale(fy, shift_y));
             let size = (padded, height);
-            let Scratch { source, rows, predictions } = scratch;
+            let Scratch { sources, rows, predictions } = scratch;
             let out = &mut predictions[l][..padded * height];
-            interpolate(reference, c, at, size, fractions, bit_depth, source, rows, out);
+            interpolate(reference, c, at, size, fractions, bit_depth, sources, rows, out);
         }
 
         let plane = &mut pic.planes[c];
@@ -148,7 +158,7 @@ pub(crate) fn predict(
             let shift = weights.denominator[(c > 0) as usize] + extra;
             if bi {
                 let ((w0, o0), (w1, o1)) = (entry(0), entry(1));
-                let round = (o0 + o1 + 1) << shift;
+                let round = ((o0 + o1 + 1) << shift) + OFFSET * (w0 + w1);
                 for ((row, p0), p1) in rows.zip(p0).zip(p1) {
                     for ((d, &a), &b) in row.iter_mut().zip(p0).zip(p1) {
                         let v = (a as i32 * w0 + b as i32 * w1 + round) >> (shift + 1);
@@ -157,7 +167,7 @@ pub(crate) fn predict(
                 }
             } else {
                 let (p, (w, o)) = if motion.uses(0) { (p0, entry(0)) } else { (p1, entry(1)) };
-                let round = 1 << (shift - 1);
+                let round = (1 << (shift - 1)) + OFFSET * w;
                 for (row, p) in rows.zip(p) {
                     for (d, &a) in row.iter_mut().zip(p) {
                         let v = ((a as i32 * w + round) >> shift) + o;
@@ -167,30 +177,46 @@ pub(crate) fn predict(
             }
             continue;
         }
-        // 16 bits are enough: where a sum saturates, the sample does as well.
-        let max = max as i16;
-        if bi {
-            let round = 1i16 << extra;
-            for ((row, p0), p1) in rows.zip(p0).zip(p1) {
-                put(row, |at| {
-                    let (a, b) = (group(p0, at), group(p1, at));
-                    std::array::from_fn(|i| {
-                        let sum = a[i].saturating_add(b[i]).saturating_add(round);
-                        (sum >> (extra + 1)).clamp(0, max) as u16
-                    })
-                });
-            }
+        let sums = if bi {
+            [&scratch.predictions[0][..], &scratch.predictions[1]]
         } else {
-            let p = if motion.uses(0) { p0 } else { p1 };
-            let round = 1i16 << (extra - 1);
-            for (row, p) in rows.zip(p) {
-                put(row, |at| {
-                    let a = group(p, at);
-                    std::array::from_fn(|i| {
-                        (a[i].saturating_add(round) >> extra).clamp(0, max) as u16
-                    })
-                });
-            }
+            [&scratch.predictions[motion.uses(1) as usize][..], &[]]
+        };
+        let output = simd::Output {
+            sums,
+            sums_stride: padded,
+            width,
+            height,
+            shift: extra + bi as u32,
+            offset: (OFFSET >> extra) as i16,
+            max: max as i16,
+        };
+        let out = &mut plane.data[y * stride + x..];
+        if !simd::output(&output, out, stride) {
+            safe_output(&output, out, stride);
+        }
+    }
+}
+
+/// Turns the sums of one or two predictions into samples.
+///
+/// 16 bits are enough: where a sum saturates, the sample does as well.
+fn safe_output(output: &simd::Output, out: &mut [u16], stride: usize) {
+    let &simd::Output { sums: [p0, p1], sums_stride, width, height, shift, offset, max } = output;
+    let round = 1i16 << (shift - 1);
+    let sample = |sum: i16| ((sum.saturating_add(round) >> shift) + offset).clamp(0, max) as u16;
+    let rows = out.chunks_mut(stride).take(height).map(|row| &mut row[..width]);
+    if p1.is_empty() {
+        for (row, p) in rows.zip(p0.chunks_exact(sums_stride)) {
+            put(row, |at| group(p, at).map(sample));
+        }
+    } else {
+        let sums = p0.chunks_exact(sums_stride).zip(p1.chunks_exact(sums_stride));
+        for (row, (p0, p1)) in rows.zip(sums) {
+            put(row, |at| {
+                let (a, b) = (group(p0, at), group(p1, at));
+                std::array::from_fn(|i| sample(a[i].saturating_add(b[i])))
+            });
         }
     }
 }
@@ -214,8 +240,8 @@ fn put(row: &mut [u16], values: impl Fn(usize) -> [u16; LANES]) {
 }
 
 /// Interpolates a block whose top left sample is at `x`, `y` before the
-/// horizontal and vertical filters apply. The result has 14 bits. The width
-/// is a multiple of `LANES`.
+/// horizontal and vertical filters apply. The result has 14 bits, minus
+/// `OFFSET`. The width is a multiple of `LANES`.
 #[allow(clippy::too_many_arguments)]
 fn interpolate(
     reference: &RefPicture,
@@ -224,7 +250,7 @@ fn interpolate(
     (width, height): (usize, usize),
     (horizontal, vertical): (usize, usize),
     bit_depth: u32,
-    source: &mut [u16],
+    sources: &mut Sources,
     rows: &mut [i16],
     out: &mut [i16],
 ) {
@@ -243,33 +269,51 @@ fn interpolate(
     let inside = x >= 0 && x + full_width as isize - 1 <= last_x;
     let shift = bit_depth - 8;
     let filters = (is_luma, horizontal, vertical);
-    if inside && y >= 0 && bottom <= last_y && y >> band_log2 == bottom >> band_log2 {
-        let (x, y) = (x as usize, y as usize);
-        let start = (y & ((1 << band_log2) - 1)) * stride + x;
-        match &reference.band(y >> band_log2).planes[c] {
-            Samples::Bytes(bytes) => {
-                filter(&bytes[start..], stride, width, height, filters, shift, rows, out)
-            }
-            Samples::Words(words) => {
-                filter(&words[start..], stride, width, height, filters, shift, rows, out)
-            }
+    let one_band = inside && y >= 0 && bottom <= last_y && y >> band_log2 == bottom >> band_log2;
+    let size = (full_width, full_height);
+    // Any band has the same type of samples.
+    let index = y.clamp(0, last_y) as usize >> band_log2;
+    let Sources { bytes, words } = sources;
+    match &reference.band(index).planes[c] {
+        Samples::Bytes(band) => {
+            let (src, stride) = if one_band {
+                (&band[(y as usize - (index << band_log2)) * stride + x as usize..], stride)
+            } else {
+                (gather_block(reference, c, (x, y), size, bytes), full_width)
+            };
+            filter(src, stride, width, height, filters, shift, rows, out);
         }
-        return;
+        Samples::Words(band) => {
+            let (src, stride) = if one_band {
+                (&band[(y as usize - (index << band_log2)) * stride + x as usize..], stride)
+            } else {
+                (gather_block(reference, c, (x, y), size, words), full_width)
+            };
+            filter(src, stride, width, height, filters, shift, rows, out);
+        }
     }
-    // Blocks that reach into another band or over the edge are collected.
-    let lines = source.chunks_exact_mut(full_width).take(full_height);
-    gather(reference, c, (x, y), full_width, lines);
-    filter(source, full_width, width, height, filters, shift, rows, out);
+}
+
+/// Collects a block that reaches into another band or over the edge.
+fn gather_block<'a, T: Input>(
+    reference: &RefPicture,
+    c: usize,
+    at: (isize, isize),
+    (width, height): (usize, usize),
+    out: &'a mut [T],
+) -> &'a [T] {
+    gather(reference, c, at, width, out.chunks_exact_mut(width).take(height));
+    out
 }
 
 /// Copies a block of samples from a finished picture. Those over the edge are
 /// like the nearest inside.
-fn gather<'a>(
+fn gather<'a, T: Input + 'a>(
     reference: &RefPicture,
     c: usize,
     (x, y): (isize, isize),
     width: usize,
-    lines: impl Iterator<Item = &'a mut [u16]>,
+    lines: impl Iterator<Item = &'a mut [T]>,
 ) {
     let stride = reference.plane_width(c);
     let band_log2 = reference.band_height_log2(c);
@@ -285,14 +329,15 @@ fn gather<'a>(
     }
 }
 
-fn gather_row<T: Input>(row: &[T], x: isize, inside: bool, line: &mut [u16]) {
+fn gather_row<S: Input, T: Input>(row: &[S], x: isize, inside: bool, line: &mut [T]) {
     if inside {
-        for (d, v) in line.iter_mut().zip(&row[x as usize..]) {
-            *d = v.value() as u16;
+        for (d, s) in line.iter_mut().zip(&row[x as usize..]) {
+            *d = T::from_sample(s.value() as u16);
         }
     } else {
         for (d, x) in line.iter_mut().zip(x..) {
-            *d = row[x.clamp(0, row.len() as isize - 1) as usize].value() as u16;
+            let nearest = row[x.clamp(0, row.len() as isize - 1) as usize];
+            *d = T::from_sample(nearest.value() as u16);
         }
     }
 }
@@ -314,22 +359,22 @@ fn filter<T: Input>(
         (0, 0) => {
             for (line, row) in out.chunks_exact_mut(width).zip(src.chunks(stride)) {
                 for (d, v) in line.iter_mut().zip(row) {
-                    *d = v.value() << (6 - shift);
+                    *d = (v.value() << (6 - shift)) - OFFSET as i16;
                 }
             }
         }
         (fraction, 0) => {
-            with_filter!(is_luma, fraction, filter_rows(src, stride, out, width, shift))
+            with_filter!(is_luma, fraction, filter_rows(src, stride, out, width, shift, OFFSET))
         }
         (0, fraction) => {
-            with_filter!(is_luma, fraction, filter_columns(src, stride, out, width, shift))
+            with_filter!(is_luma, fraction, filter_columns(src, stride, out, width, shift, OFFSET))
         }
         (first, second) => {
             let extra = if is_luma { 7 } else { 3 };
             let rows = &mut rows[..width * (height + extra)];
-            with_filter!(is_luma, first, filter_rows(src, stride, rows, width, shift));
+            with_filter!(is_luma, first, filter_rows(src, stride, rows, width, shift, 0));
             let rows = &*rows;
-            with_filter!(is_luma, second, filter_columns(rows, width, out, width, 6));
+            with_filter!(is_luma, second, filter_columns(rows, width, out, width, 6, OFFSET));
         }
     }
 }
@@ -337,9 +382,28 @@ fn filter<T: Input>(
 /// Sample types that filters read.
 trait Input: Copy + Default {
     fn value(self) -> i16;
+    fn from_sample(sample: u16) -> Self;
+
+    /// Like `filter_rows` and `filter_columns`, but with vector instructions.
+    /// They return false if the processor has none that fit.
+    fn vector_rows(block: &simd::Block<Self>, out: &mut [i16]) -> bool;
+    fn vector_columns(block: &simd::Block<Self>, out: &mut [i16]) -> bool;
 }
 
 impl Input for u8 {
+    #[inline(always)]
+    fn from_sample(sample: u16) -> u8 {
+        sample as u8
+    }
+
+    fn vector_rows(block: &simd::Block<u8>, out: &mut [i16]) -> bool {
+        simd::rows_of_bytes(block, out)
+    }
+
+    fn vector_columns(block: &simd::Block<u8>, out: &mut [i16]) -> bool {
+        simd::columns_of_bytes(block, out)
+    }
+
     #[inline(always)]
     fn value(self) -> i16 {
         self as i16
@@ -348,12 +412,38 @@ impl Input for u8 {
 
 impl Input for u16 {
     #[inline(always)]
+    fn from_sample(sample: u16) -> u16 {
+        sample
+    }
+
+    fn vector_rows(block: &simd::Block<u16>, out: &mut [i16]) -> bool {
+        simd::rows_of_words(block, out)
+    }
+
+    fn vector_columns(block: &simd::Block<u16>, out: &mut [i16]) -> bool {
+        simd::columns_of_words(block, out)
+    }
+
+    #[inline(always)]
     fn value(self) -> i16 {
         self as i16
     }
 }
 
 impl Input for i16 {
+    #[inline(always)]
+    fn from_sample(sample: u16) -> i16 {
+        sample as i16
+    }
+
+    fn vector_rows(_: &simd::Block<i16>, _: &mut [i16]) -> bool {
+        false
+    }
+
+    fn vector_columns(block: &simd::Block<i16>, out: &mut [i16]) -> bool {
+        simd::columns_of_sums(block, out)
+    }
+
     #[inline(always)]
     fn value(self) -> i16 {
         self
@@ -362,7 +452,11 @@ impl Input for i16 {
 
 /// Applies a filter to groups of samples, one for each tap.
 #[inline(always)]
-fn apply<T: Input, F: Filter>(shift: u32, input: impl Fn(usize) -> [T; LANES]) -> [i16; LANES] {
+fn apply<T: Input, F: Filter>(
+    shift: u32,
+    offset: i32,
+    input: impl Fn(usize) -> [T; LANES],
+) -> [i16; LANES] {
     if shift == 0 {
         // Only for 8-bit samples, whose sums fit into 16 bits.
         let mut sum = [0i16; LANES];
@@ -372,7 +466,7 @@ fn apply<T: Input, F: Filter>(shift: u32, input: impl Fn(usize) -> [T; LANES]) -
                 *s = s.wrapping_add(v.value().wrapping_mul(f));
             }
         }
-        return sum;
+        return sum.map(|s| s.wrapping_sub(offset as i16));
     }
     let mut sum = [0i32; LANES];
     for (k, &f) in F::TAPS.iter().enumerate() {
@@ -381,7 +475,7 @@ fn apply<T: Input, F: Filter>(shift: u32, input: impl Fn(usize) -> [T; LANES]) -
             *s += v.value() as i32 * f as i32;
         }
     }
-    sum.map(|s| (s >> shift) as i16)
+    sum.map(|s| ((s >> shift) - offset) as i16)
 }
 
 fn filter_rows<T: Input, F: Filter>(
@@ -390,11 +484,27 @@ fn filter_rows<T: Input, F: Filter>(
     out: &mut [i16],
     width: usize,
     shift: u32,
+    offset: i32,
+) {
+    let block = simd::Block { src, stride, width, taps: F::TAPS, shift, offset: offset as i16 };
+    if T::vector_rows(&block, out) {
+        return;
+    }
+    safe_rows::<T, F>(src, stride, out, width, shift, offset);
+}
+
+fn safe_rows<T: Input, F: Filter>(
+    src: &[T],
+    stride: usize,
+    out: &mut [i16],
+    width: usize,
+    shift: u32,
+    offset: i32,
 ) {
     for (line, row) in out.chunks_exact_mut(width).zip(src.chunks(stride)) {
         let row = &row[..width + F::TAPS.len() - 1];
         for (n, d) in line.chunks_exact_mut(LANES).enumerate() {
-            d.copy_from_slice(&apply::<_, F>(shift, |k| group(row, n * LANES + k)));
+            d.copy_from_slice(&apply::<_, F>(shift, offset, |k| group(row, n * LANES + k)));
         }
     }
 }
@@ -405,6 +515,22 @@ fn filter_columns<T: Input, F: Filter>(
     out: &mut [i16],
     width: usize,
     shift: u32,
+    offset: i32,
+) {
+    let block = simd::Block { src, stride, width, taps: F::TAPS, shift, offset: offset as i16 };
+    if T::vector_columns(&block, out) {
+        return;
+    }
+    safe_columns::<T, F>(src, stride, out, width, shift, offset);
+}
+
+fn safe_columns<T: Input, F: Filter>(
+    src: &[T],
+    stride: usize,
+    out: &mut [i16],
+    width: usize,
+    shift: u32,
+    offset: i32,
 ) {
     for (y, line) in out.chunks_exact_mut(width).enumerate() {
         let rows: [&[T]; 8] = std::array::from_fn(|i| {
@@ -415,7 +541,167 @@ fn filter_columns<T: Input, F: Filter>(
             }
         });
         for (n, d) in line.chunks_exact_mut(LANES).enumerate() {
-            d.copy_from_slice(&apply::<_, F>(shift, |k| group(rows[k], n * LANES)));
+            d.copy_from_slice(&apply::<_, F>(shift, offset, |k| group(rows[k], n * LANES)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Applies filters as the specification describes them, without limits on
+    /// intermediate values.
+    fn expected(src: &[i64], stride: usize, taps: [&[i16]; 2], shift: u32) -> i64 {
+        let row = |y: usize| -> i64 {
+            let terms = taps[0].iter().enumerate();
+            terms.map(|(k, &f)| src[y * stride + k] * f as i64).sum()
+        };
+        match taps {
+            [[], []] => src[0] << (6 - shift),
+            [_, []] => row(0) >> shift,
+            [[], column] => {
+                let terms = column.iter().enumerate();
+                terms.map(|(k, &f)| src[k * stride] * f as i64).sum::<i64>() >> shift
+            }
+            [_, column] => {
+                let terms = column.iter().enumerate();
+                terms.map(|(k, &f)| (row(k) >> shift) * f as i64).sum::<i64>() >> 6
+            }
+        }
+    }
+
+    fn check<T: Input + TryFrom<i64>>(bit_depth: u32) {
+        let mut seed = 1u64;
+        let mut random = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let max = (1i64 << bit_depth) - 1;
+        let shift = bit_depth - 8;
+        for (is_luma, h, v) in (0..4)
+            .flat_map(|h| (0..4).map(move |v| (true, h, v)))
+            .chain((0..8).flat_map(|h| (0..8).map(move |v| (false, h, v))))
+        {
+            let taps = |f: usize| -> &[i16] {
+                match (is_luma, f) {
+                    (_, 0) => &[],
+                    (true, _) => &LUMA[f],
+                    (false, _) => &CHROMA[f],
+                }
+            };
+            for (width, height) in [(8, 3), (16, 9), (24, 4), (64, 2)] {
+                let stride = width + 7;
+                let extreme = random(2) == 0;
+                let mut src: Vec<i64> = (0..stride * (height + 7))
+                    .map(|_| {
+                        if extreme {
+                            max * random(2) as i64
+                        } else {
+                            random(max as u64 + 1) as i64
+                        }
+                    })
+                    .collect();
+                if extreme && !taps(h).is_empty() && !taps(v).is_empty() {
+                    // The largest result that is possible.
+                    for (y, &a) in taps(v).iter().enumerate() {
+                        for (x, &b) in taps(h).iter().enumerate() {
+                            src[y * stride + x] = if (a > 0) == (b > 0) { max } else { 0 };
+                        }
+                    }
+                }
+                let samples: Vec<T> =
+                    src.iter().map(|&s| T::try_from(s).unwrap_or_default()).collect();
+                let mut rows = vec![0; width * (height + 7)];
+                let mut out = vec![0; width * height];
+                let filters = (is_luma, h, v);
+                filter(&samples, stride, width, height, filters, shift, &mut rows, &mut out);
+                for (i, &o) in out.iter().enumerate() {
+                    let at = i / width * stride + i % width;
+                    let expected = expected(&src[at..], stride, [taps(h), taps(v)], shift);
+                    assert_eq!(o as i64 + OFFSET as i64, expected, "{bit_depth} bits, {filters:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filters_follow_the_specification() {
+        check::<u8>(8);
+        for bit_depth in 8..=12 {
+            check::<u16>(bit_depth);
+        }
+    }
+
+    fn compare<T: Input + TryFrom<i64>, F: Filter>(max: i64, shift: u32, offset: i32) {
+        let mut seed = 7u64;
+        let taps = F::TAPS;
+        for width in (8..=64).step_by(8) {
+            let (stride, height) = (width + 9, 5);
+            let src: Vec<T> = (0..stride * (height + 7))
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    T::try_from((seed >> 33) as i64 % (max + 1)).unwrap_or_default()
+                })
+                .collect();
+            let src = &src[..];
+            let block = simd::Block { src, stride, width, taps, shift, offset: offset as i16 };
+            let mut out = [vec![0; width * height], vec![0; width * height]];
+            if T::vector_rows(&block, &mut out[0]) {
+                safe_rows::<T, F>(src, stride, &mut out[1], width, shift, offset);
+                assert_eq!(out[0], out[1]);
+            }
+            if T::vector_columns(&block, &mut out[0]) {
+                safe_columns::<T, F>(src, stride, &mut out[1], width, shift, offset);
+                assert_eq!(out[0], out[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn vector_output_matches_safe_output() {
+        let mut seed = 3u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as i16
+        };
+        let sums: [Vec<i16>; 2] = std::array::from_fn(|_| (0..64 * 4).map(|_| random()).collect());
+        for (bit_depth, bi) in (8..=12).flat_map(|depth| [(depth, false), (depth, true)]) {
+            for width in [2, 4, 6, 8, 12, 16, 24, 32, 48, 64] {
+                let extra = 14 - bit_depth;
+                let output = simd::Output {
+                    sums: [&sums[0], if bi { &sums[1] } else { &[] }],
+                    sums_stride: 64,
+                    width,
+                    height: 4,
+                    shift: extra + bi as u32,
+                    offset: (OFFSET >> extra) as i16,
+                    max: (1 << bit_depth) - 1,
+                };
+                // The last row ends with the block.
+                let mut out = [vec![7; 70 * 3 + width], vec![7; 70 * 3 + width]];
+                if simd::output(&output, &mut out[0], 70) {
+                    safe_output(&output, &mut out[1], 70);
+                    assert_eq!(out[0], out[1], "{bit_depth} bits, width {width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vector_code_matches_safe_code() {
+        fn all<F: Filter>() {
+            compare::<u8, F>(255, 0, OFFSET);
+            compare::<u8, F>(255, 0, 0);
+            compare::<u16, F>(1023, 2, OFFSET);
+            compare::<u16, F>(4095, 4, 0);
+            compare::<i16, F>(16383, 6, OFFSET);
+        }
+        all::<Luma<1>>();
+        all::<Luma<2>>();
+        all::<Luma<3>>();
+        all::<Chroma<1>>();
+        all::<Chroma<4>>();
+        all::<Chroma<7>>();
     }
 }

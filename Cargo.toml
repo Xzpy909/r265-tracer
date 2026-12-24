@@ -10,11 +10,16 @@ readme = "README.md"
 categories = ["multimedia::video"]
 keywords = ["h265", "hevc", "video", "decoder"]
 
+[features]
+default = ["simd"]
+# Faster code for x86-64 processors with AVX2, which needs some `unsafe`.
+simd = []
+
 [dependencies]
 
 [profile.release]
 debug = 1
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_docs = "warn"

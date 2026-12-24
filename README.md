@@ -7,7 +7,7 @@
 
 # r265-tracer
 
-H.265 (HEVC) video decoder in pure Rust. No dependencies, no unsafe code.
+H.265 (HEVC) video decoder in pure Rust without dependencies.
 
 To play a file:
 
@@ -73,10 +73,13 @@ layer is decoded.
 
 `Options::threads` lets several threads work, each on a different picture. The
 frames are the same, but come a few pictures later. On four cores of a 2.1 GHz
-server, 1080p streams run at about 90 to 120 frames per second, and at 30 to
-50 with one thread. Each thread takes about as much memory as two pictures. If
-a program only has to run on newer x86 processors, `RUSTFLAGS="-C
-target-cpu=x86-64-v3"` makes it about 10% faster.
+server, 1080p streams run at about 95 to 120 frames per second, and at 40 to
+55 with one thread. Each thread takes about as much memory as two pictures.
+
+On x86-64 processors with AVX2, the decoder uses vector instructions. These
+need `unsafe` code, all of which is in `src/simd.rs`. Other processors get safe
+code with the same results. To build without any `unsafe`, turn off the default
+features: `r265-tracer = { version = "0.1", default-features = false }`.
 
 ## Tests
 
