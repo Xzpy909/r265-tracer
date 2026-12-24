@@ -347,6 +347,10 @@ fn last_position(c: &mut Cabac, ctx: &mut Contexts, p: &ResidualParams) -> (usiz
 /// coeff_abs_level_remaining (9.3.3.11). With `limited`, codes are at most 32
 /// bins long and the longest ones hold `range` bits.
 fn remaining_level(c: &mut Cabac, rice: u32, limited: bool, range: u32) -> Result<i64> {
+    // Only damaged streams have more bits than a level can have, here and below.
+    if rice > 32 {
+        return Err(Error::Invalid("coefficient level"));
+    }
     let mut prefix = 0;
     while c.bypass() {
         prefix += 1;
@@ -358,7 +362,6 @@ fn remaining_level(c: &mut Cabac, rice: u32, limited: bool, range: u32) -> Resul
             return Err(Error::Invalid("coefficient level"));
         }
     }
-    // Only damaged streams get here with more bits than a level can have.
     if rice + prefix.saturating_sub(3) > 32 {
         return Err(Error::Invalid("coefficient level"));
     }
@@ -368,4 +371,27 @@ fn remaining_level(c: &mut Cabac, rice: u32, limited: bool, range: u32) -> Resul
         let bits = prefix - 3;
         (((1i64 << bits) + 2) << rice) + c.bypass_bits(bits + rice) as i64
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bins that are all ones make the largest levels, which must not
+    /// overflow the adaptation however often they come.
+    #[test]
+    fn huge_levels_are_refused() {
+        for limited in [false, true] {
+            let data = [0xff; 4096];
+            let mut c = Cabac::new(&data, 0);
+            let mut statistic = 0;
+            let result = (0..400).try_for_each(|_| {
+                let rice = statistic as u32 / 4;
+                let level = remaining_level(&mut c, rice, limited, 15)?;
+                adapt(&mut statistic, level);
+                Ok(())
+            });
+            assert_eq!(result, Err(Error::Invalid("coefficient level")));
+        }
+    }
 }
