@@ -15,9 +15,10 @@ enum Hash {
 /// Hashes of the planes of a picture.
 pub(crate) struct PictureHash([Hash; 3]);
 
-/// Looks for a hash in the unescaped payload of an SEI NAL unit.
-pub(crate) fn parse_sei(data: &[u8], planes: usize) -> Result<Option<PictureHash>> {
-    let r = &mut BitReader::new(data);
+/// Finds an SEI message in the unescaped payload of an SEI NAL unit and
+/// returns a reader at its start.
+pub(crate) fn find_sei(data: &[u8], wanted: usize) -> Result<Option<BitReader<'_>>> {
+    let mut r = BitReader::new(data);
     // Messages follow each other up to the trailing bits, which take a byte.
     while r.bytes_left() > 1 {
         let mut number = || -> Result<usize> {
@@ -31,29 +32,34 @@ pub(crate) fn parse_sei(data: &[u8], planes: usize) -> Result<Option<PictureHash
             }
         };
         let (kind, size) = (number()?, number()?);
-        if kind != 132 {
-            r.skip(size * 8)?;
-            continue;
+        if kind == wanted {
+            return Ok(Some(r));
         }
-        let method = r.bits(8)?;
-        let mut hashes = [Hash::Checksum(0); 3];
-        for hash in &mut hashes[..planes] {
-            *hash = match method {
-                0 => {
-                    let mut md5 = [0; 16];
-                    for byte in &mut md5 {
-                        *byte = r.bits(8)? as u8;
-                    }
-                    Hash::Md5(md5)
-                }
-                1 => Hash::Crc(r.bits(16)? as u16),
-                2 => Hash::Checksum(r.bits(32)?),
-                _ => return Ok(None),
-            };
-        }
-        return Ok(Some(PictureHash(hashes)));
+        r.skip(size * 8)?;
     }
     Ok(None)
+}
+
+/// Looks for a hash in the unescaped payload of an SEI NAL unit.
+pub(crate) fn parse_sei(data: &[u8], planes: usize) -> Result<Option<PictureHash>> {
+    let Some(mut r) = find_sei(data, 132)? else { return Ok(None) };
+    let method = r.bits(8)?;
+    let mut hashes = [Hash::Checksum(0); 3];
+    for hash in &mut hashes[..planes] {
+        *hash = match method {
+            0 => {
+                let mut md5 = [0; 16];
+                for byte in &mut md5 {
+                    *byte = r.bits(8)? as u8;
+                }
+                Hash::Md5(md5)
+            }
+            1 => Hash::Crc(r.bits(16)? as u16),
+            2 => Hash::Checksum(r.bits(32)?),
+            _ => return Ok(None),
+        };
+    }
+    Ok(Some(PictureHash(hashes)))
 }
 
 impl PictureHash {

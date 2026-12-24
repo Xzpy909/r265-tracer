@@ -32,8 +32,13 @@ pub(crate) struct Sao {
 pub(crate) struct Picture {
     pub sps: Arc<Sps>,
     pub poc: i32,
-    /// Parts are missing or were decoded from damaged data.
-    pub damaged: bool,
+    /// Attached by the caller of the decoder.
+    pub timestamp: Option<i64>,
+    /// Whether decoding can start here.
+    pub key: bool,
+    /// If the picture is not as the encoder intended: number in decoding
+    /// order of the latest picture whose loss or damage has an effect on it.
+    pub damaged: Option<u64>,
     pub hash: HashCheck,
     /// Hash from the stream, until it has been compared.
     pub hash_expected: Option<PictureHash>,
@@ -85,7 +90,9 @@ impl Picture {
         Picture {
             sps: sps.clone(),
             poc,
-            damaged: false,
+            timestamp: None,
+            key: false,
+            damaged: None,
             hash: HashCheck::None,
             hash_expected: None,
             planes,
@@ -118,7 +125,6 @@ impl Picture {
         for (c, plane) in picture.planes.iter_mut().enumerate() {
             plane.data.fill(1 << (sps.bit_depth(c) - 1));
         }
-        picture.damaged = true;
         picture.release_block_data();
         picture
     }

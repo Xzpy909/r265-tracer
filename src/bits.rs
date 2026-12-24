@@ -17,6 +17,13 @@ pub(crate) fn unescape(nal: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Whether a NAL unit is the start of a key frame, where decoding can begin.
+///
+/// Parameter sets may precede the key frame; the decoder needs those as well.
+pub fn starts_key_frame(nal: &[u8]) -> bool {
+    matches!(nal, [first, _, third, ..] if (16..=21).contains(&(first >> 1)) && third >> 7 == 1)
+}
+
 /// Splits an Annex B byte stream into NAL units.
 ///
 /// The units are what [`Decoder::push_nal`](crate::Decoder::push_nal) takes.

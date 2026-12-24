@@ -40,7 +40,7 @@ mod slice;
 mod stress;
 mod transform;
 
-pub use bits::split_annex_b;
+pub use bits::{split_annex_b, starts_key_frame};
 pub use decoder::Decoder;
 pub use error::{Error, Result};
 
@@ -56,11 +56,15 @@ pub struct Options {
     /// Compare pictures with the hashes in the stream, if it has any. The
     /// result is in [`Frame::hash`]. Off by default because it takes time.
     pub verify_hashes: bool,
+    /// Start at any picture instead of waiting for a key frame or a recovery
+    /// point. The first pictures then look wrong and are marked as damaged.
+    /// Off by default.
+    pub start_anywhere: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_pixels: 1 << 26, verify_hashes: false }
+        Options { max_pixels: 1 << 26, verify_hashes: false, start_anywhere: false }
     }
 }
 
@@ -169,6 +173,10 @@ pub struct Frame {
     /// Picture order count: the position in output order, counted from the
     /// last key frame that restarts it.
     pub poc: i32,
+    /// What [`Decoder::set_timestamp`] had set when the picture started.
+    pub timestamp: Option<i64>,
+    /// Whether this is a key frame, where decoding can start.
+    pub key: bool,
     /// Parts of the picture, or of the pictures it was predicted from, were
     /// missing or damaged.
     pub damaged: bool,

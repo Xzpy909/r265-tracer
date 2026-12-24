@@ -38,6 +38,16 @@ struct Stored {
     latency: u32,
 }
 
+/// Announcement in an SEI message that decoding can start at a picture which
+/// is not a key frame, and gives the right result somewhat later.
+struct RecoveryPoint {
+    /// Number in decoding order and POC of the picture with the message.
+    number: u64,
+    poc: i32,
+    /// First picture in output order that is right.
+    recovered: i32,
+}
+
 /// A reference picture of the current picture.
 #[derive(Clone)]
 struct Reference {
@@ -46,6 +56,8 @@ struct Reference {
 }
 
 struct Current {
+    /// Position in decoding order.
+    number: u64,
     sps: Arc<Sps>,
     pps: Arc<Pps>,
     layout: CtbLayout,
@@ -82,8 +94,16 @@ pub struct Decoder {
     /// Leading pictures of the last key frame refer to pictures before it
     /// that are not there.
     skip_leading: bool,
-    /// The slices of the current picture are being skipped.
+    /// The last picture was left out on purpose.
     skipping: bool,
+    /// Kind and lowest bits of the POC of the last picture that was started.
+    last_started: Option<(u8, u32)>,
+    /// Number of pictures started so far.
+    count: u64,
+    /// POC distance from a recovery point SEI message for the next picture.
+    recovery_distance: Option<i32>,
+    recovery_points: Vec<RecoveryPoint>,
+    timestamp: Option<i64>,
     /// POC of the last picture that others can count from (prevTid0Pic).
     previous_poc: i32,
 }
@@ -101,13 +121,19 @@ impl Decoder {
             sequence_start: true,
             skip_leading: false,
             skipping: true,
+            last_started: None,
+            count: 1,
+            recovery_distance: None,
+            recovery_points: Vec::new(),
+            timestamp: None,
             previous_poc: 0,
         }
     }
 
     /// Decodes one NAL unit, given without start code or length prefix.
     ///
-    /// Decoding starts at the first key frame; slices before it are ignored.
+    /// Decoding starts at the first key frame or recovery point; slices before
+    /// it are ignored. See also [`Options::start_anywhere`].
     pub fn push_nal(&mut self, nal: &[u8]) -> Result<()> {
         let [first, second, payload @ ..] = nal else {
             return Err(Error::Truncated);
@@ -151,7 +177,14 @@ impl Decoder {
                         })?;
                         self.pps.insert(pps.id, Arc::new(pps));
                     }
-                    36 | 37 => self.sequence_start = true,
+                    36 | 37 => self.end_sequence(),
+                    39 => {
+                        let data = bits::unescape(payload);
+                        if let Some(mut message) = hash::find_sei(&data, 6)? {
+                            let distance = message.se_range(-32768, 32767, "recovery point")?;
+                            self.recovery_distance = Some(distance);
+                        }
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -177,8 +210,38 @@ impl Decoder {
     pub fn flush(&mut self) {
         self.finish_picture();
         self.output_all();
-        self.sequence_start = true;
+        self.end_sequence();
         self.skipping = true;
+    }
+
+    /// Forgets all pictures, including those that are ready but have not been
+    /// taken. Parameter sets stay.
+    ///
+    /// Use this for seeking: then go on with the NAL units from a key frame.
+    pub fn reset(&mut self) {
+        self.current = None;
+        self.stored.clear();
+        self.ready.clear();
+        self.end_sequence();
+        self.skipping = true;
+        self.timestamp = None;
+    }
+
+    /// Sets the timestamp of the pictures that start from now on.
+    ///
+    /// Call it before the first NAL unit of each picture. The decoder does not
+    /// interpret the value and hands it out as [`Frame::timestamp`], in the
+    /// order in which the pictures are shown.
+    pub fn set_timestamp(&mut self, timestamp: Option<i64>) {
+        self.finish_picture();
+        self.timestamp = timestamp;
+    }
+
+    fn end_sequence(&mut self) {
+        self.sequence_start = true;
+        self.last_started = None;
+        self.recovery_distance = None;
+        self.recovery_points.clear();
     }
 
     /// Returns the next picture in output order, if one is ready.
@@ -188,37 +251,61 @@ impl Decoder {
 
     fn slice_segment(&mut self, nal_type: u8, base_layer: bool, data: &[u8]) -> Result<()> {
         let (first, pps_id) = slice::peek_pps_id(nal_type, data)?;
-        if first {
-            self.finish_picture();
-            self.skipping = true;
-        } else if self.skipping {
-            return Ok(());
-        }
-        let (sps, pps, previous) = match &self.current {
-            Some(current) => {
-                if pps_id != current.pps.id {
-                    return Err(Error::Invalid("several PPSs in one picture"));
+        // Parameter sets cannot change while a picture is being decoded.
+        let sets = self.pps.get(&pps_id).ok_or(Error::Invalid("missing PPS")).and_then(|pps| {
+            let sps = self.sps.get(&pps.sps_id).ok_or(Error::Invalid("missing SPS"))?;
+            Ok((sps.clone(), pps.clone()))
+        });
+        let previous = self.current.as_ref().and_then(|c| c.picture.slices.last());
+        let header = sets.and_then(|(sps, pps)| {
+            let header = SliceHeader::parse(nal_type, data, &sps, &pps, previous)?;
+            Ok((header, sps, pps))
+        });
+        let (header, sps, pps) = match header {
+            Ok(result) => result,
+            Err(_) if self.skipping && !first => return Ok(()),
+            Err(error) => {
+                if first {
+                    self.finish_picture();
+                    self.skipping = false;
                 }
-                (current.sps.clone(), current.pps.clone(), current.picture.slices.last())
-            }
-            None => {
-                let pps = self.pps.get(&pps_id).ok_or(Error::Invalid("missing PPS"))?;
-                let sps = self.sps.get(&pps.sps_id).ok_or(Error::Invalid("missing SPS"))?;
-                (sps.clone(), pps.clone(), None)
+                self.mark_damaged();
+                return Err(error);
             }
         };
-        let header = SliceHeader::parse(nal_type, data, &sps, &pps, previous);
-        if header.is_err() {
-            self.mark_damaged();
-        }
-        let header = header?;
-        if first {
-            if !self.start_picture(nal_type, base_layer, &header, sps, pps)? {
+
+        // The first slice of a picture may be lost, so other independent
+        // slices can start one as well.
+        let id = (nal_type, header.poc_lsb);
+        let same = self.last_started == Some(id);
+        let key = (BLA_W_LP..=CRA).contains(&nal_type);
+        let starts = if first {
+            if same && !key {
+                return Err(Error::Invalid("picture sent twice"));
+            }
+            true
+        } else {
+            !header.dependent && !same
+        };
+        if starts {
+            self.finish_picture();
+            self.skipping = !self.start_picture(nal_type, base_layer, &header, sps, pps)?;
+            if self.skipping {
                 return Ok(());
             }
-            self.skipping = false;
+            self.last_started = Some(id);
         }
-        let Some(current) = &mut self.current else { return Ok(()) };
+        let Some(current) = &mut self.current else {
+            return if self.skipping {
+                Ok(())
+            } else {
+                Err(Error::Invalid("slice without a picture"))
+            };
+        };
+        if pps_id != current.pps.id {
+            self.mark_damaged();
+            return Err(Error::Invalid("several PPSs in one picture"));
+        }
         let result = current.decode_slice(header, data);
         if result.is_err() {
             self.mark_damaged();
@@ -228,7 +315,7 @@ impl Decoder {
 
     fn mark_damaged(&mut self) {
         if let Some(current) = &mut self.current {
-            current.picture.damaged = true;
+            current.picture.damaged = Some(current.number);
         }
     }
 
@@ -243,16 +330,18 @@ impl Decoder {
     ) -> Result<bool> {
         let key = (BLA_W_LP..=CRA).contains(&nal_type);
         let idr = nal_type == IDR_W_RADL || nal_type == IDR_N_LP;
-        let restarts = key && (nal_type != CRA || self.sequence_start);
-        if self.sequence_start && !key {
+        let restarts = self.sequence_start || key && nal_type != CRA;
+        let recovery_distance = self.recovery_distance.take();
+        let can_start = key || recovery_distance.is_some() || self.options.start_anywhere;
+        if self.sequence_start && !can_start {
             return Ok(false);
         }
         if sps.width.checked_mul(sps.height).map_or(true, |n| n > self.options.max_pixels) {
             return Err(Error::TooLarge);
         }
         let layout = CtbLayout::new(&sps, &pps)?;
-        if key {
-            self.skip_leading = restarts;
+        if key || restarts {
+            self.skip_leading = key && restarts;
         }
         self.sequence_start = false;
         if self.skip_leading && (nal_type == RASL_N || nal_type == RASL_R) {
@@ -277,9 +366,26 @@ impl Decoder {
             self.previous_poc = poc;
         }
 
+        let number = self.count;
+        self.count += 1;
+        if restarts {
+            self.recovery_points.clear();
+        }
+        if let Some(distance) = recovery_distance {
+            // Points that have been passed only matter up to the latest one.
+            if self.recovery_points.len() >= 32 {
+                self.recovery_points.remove(0);
+            }
+            let recovered = poc.wrapping_add(distance);
+            self.recovery_points.push(RecoveryPoint { number, poc, recovered });
+        }
+        let mut picture = Picture::new(&sps, poc);
+        picture.timestamp = self.timestamp;
+        picture.key = key;
         let mut current = Current {
+            number,
             layout,
-            picture: Picture::new(&sps, poc),
+            picture,
             sps,
             pps,
             before: Vec::new(),
@@ -310,7 +416,8 @@ impl Decoder {
     }
 
     /// Marks the stored pictures and collects the references of the current
-    /// one (8.3.2). Missing pictures are replaced by grey ones.
+    /// one (8.3.2). For missing pictures it takes the nearest one there is, or
+    /// a grey one.
     fn reference_picture_set(&mut self, header: &SliceHeader, current: &mut Current) {
         let sps = current.sps.clone();
         let poc = current.picture.poc;
@@ -329,11 +436,15 @@ impl Decoder {
             found.map(|i| self.stored[i].picture.clone())
         };
         let mut grey = None;
-        let mut missing = false;
+        let mut missing = Vec::new();
         let mut reference = |found: Option<Arc<Picture>>, poc: i32, long_term: bool| {
             let picture = found.unwrap_or_else(|| {
-                missing = true;
-                grey.get_or_insert_with(|| Arc::new(Picture::grey(&sps, poc))).clone()
+                missing.push(poc);
+                let others = self.stored.iter().filter(|s| s.picture.matches(&sps));
+                match others.min_by_key(|s| s.poc.abs_diff(poc)) {
+                    Some(nearest) => nearest.picture.clone(),
+                    None => grey.get_or_insert_with(|| Arc::new(Picture::grey(&sps, poc))).clone(),
+                }
             });
             Reference { info: RefInfo { poc, long_term }, picture }
         };
@@ -369,7 +480,18 @@ impl Decoder {
             stored.marking = marking;
         }
         let used = current.before.iter().chain(&current.after).chain(&current.long_term);
-        current.picture.damaged = missing || used.into_iter().any(|r| r.picture.damaged);
+        let inherited = used.filter_map(|r| r.picture.damaged);
+        // A missing picture from before a recovery point was lost before it.
+        let points = &self.recovery_points;
+        let lost = missing.iter().map(|&missing| {
+            let after = points.iter().filter(|p| missing < p.poc).map(|p| p.number).min();
+            after.unwrap_or(current.number + 1).saturating_sub(1)
+        });
+        let damaged = inherited.chain(lost).max();
+        // Once a recovery point has been reached, what was before it has no
+        // effect any more.
+        let start = points.iter().filter(|p| p.recovered <= poc).map(|p| p.number).max();
+        current.picture.damaged = damaged.filter(|&number| start.map_or(true, |s| number >= s));
     }
 
     /// Filters the current picture and stores it.
@@ -502,7 +624,7 @@ impl Current {
         if !picture.slice_addr.contains(&NOT_DECODED) {
             return;
         }
-        picture.damaged = true;
+        picture.damaged = Some(self.number);
         let poc = picture.poc;
         let references = self.before.iter().chain(&self.after);
         let source = references.min_by_key(|r| r.info.poc.abs_diff(poc)).map(|r| &r.picture);
@@ -548,7 +670,9 @@ fn to_frame(picture: &Picture) -> Frame {
         bit_depth_chroma: sps.bit_depth_chroma,
         planes: planes.collect(),
         poc: picture.poc,
-        damaged: picture.damaged,
+        timestamp: picture.timestamp,
+        key: picture.key,
+        damaged: picture.damaged.is_some(),
         hash: picture.hash,
         color: sps.color,
         chroma_location: sps.chroma_loc,
