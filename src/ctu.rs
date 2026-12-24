@@ -9,6 +9,7 @@ use crate::motion::{self, Block, Motion, Mv};
 use crate::params::{CtbLayout, Pcm, Pps, Sps};
 use crate::picture::{Picture, Sao, SaoMode, NOT_DECODED};
 use crate::residual::{self, ResidualParams};
+use crate::simd;
 use crate::slice::{SliceHeader, SliceType};
 use crate::transform::Precision;
 use crate::work::RefLists;
@@ -1115,9 +1116,11 @@ impl<'a> SliceDecoder<'a> {
         }
         let max = (1i32 << bit_depth) - 1;
         let data = &mut self.pic.planes[c].data[start..];
-        for (row, residual) in coeffs.chunks_exact(size).enumerate() {
-            for (d, &r) in data[row * stride..][..size].iter_mut().zip(residual) {
-                *d = (*d as i32 + r).clamp(0, max) as u16;
+        if !simd::add_residual(data, stride, coeffs, size, max as i16) {
+            for (row, residual) in coeffs.chunks_exact(size).enumerate() {
+                for (d, &r) in data[row * stride..][..size].iter_mut().zip(residual) {
+                    *d = (*d as i32 + r).clamp(0, max) as u16;
+                }
             }
         }
         coeffs.fill(0);

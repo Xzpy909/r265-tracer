@@ -1,5 +1,7 @@
-//! H.265 (HEVC) video decoder in pure Rust, without dependencies or unsafe
-//! code.
+//! H.265 (HEVC) video decoder in pure Rust without dependencies.
+//!
+//! `unsafe` is only used for vector instructions, in one module. Without the
+//! default feature `simd`, there is none.
 //!
 //! ```no_run
 //! let stream = std::fs::read("video.hevc").unwrap();
@@ -21,6 +23,8 @@
 //! The decoder takes NAL units in decoding order and returns pictures in
 //! output order. [`Video`] reads files: MP4, MOV, MKV and WebM.
 
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+
 mod bits;
 mod cabac;
 mod container;
@@ -40,6 +44,7 @@ mod reference;
 mod residual;
 mod sao;
 mod sei;
+mod simd;
 mod slice;
 mod source;
 #[cfg(test)]

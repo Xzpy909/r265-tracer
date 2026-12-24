@@ -1,5 +1,7 @@
 //! Inverse transforms (H.265 8.6.4).
 
+use crate::simd;
+
 /// First column of the even/odd basis: entry `i` is the coefficient for the
 /// angle `i * pi / 64`. All DCT matrix entries follow from it by symmetry.
 #[rustfmt::skip]
@@ -9,7 +11,7 @@ const COS: [i32; 33] = [
 ];
 
 /// The 32x32 matrix. Row `k` of a smaller size N is row `k * 32 / N` of it.
-const DCT: [[i32; 32]; 32] = {
+pub(crate) const DCT: [[i32; 32]; 32] = {
     let mut m = [[0; 32]; 32];
     let mut k = 0;
     while k < 32 {
@@ -70,14 +72,13 @@ fn idct<const N: usize>(src: &[i32; N], used: usize) -> [i32; N] {
     out
 }
 
+/// The matrix of the sine transform.
+pub(crate) const DST: [[i16; 4]; 4] =
+    [[29, 55, 74, 84], [74, 74, 0, -74], [84, -29, -74, 55], [55, -84, 74, -29]];
+
 #[inline]
 fn idst(s: &[i32; 4]) -> [i32; 4] {
-    [
-        29 * s[0] + 74 * s[1] + 84 * s[2] + 55 * s[3],
-        55 * s[0] + 74 * s[1] - 29 * s[2] - 84 * s[3],
-        74 * s[0] - 74 * s[2] + 74 * s[3],
-        84 * s[0] - 74 * s[1] + 55 * s[2] - 29 * s[3],
-    ]
+    std::array::from_fn(|n| (0..4).map(|k| s[k] * DST[k][n] as i32).sum())
 }
 
 /// Value ranges that depend on the bit depth and on extended_precision_processing.
@@ -145,6 +146,15 @@ pub(crate) fn inverse_dct(
         coeffs[..1 << (2 * log2_size)].fill((first * 64 + (1 << (shift - 1))) >> shift);
         return;
     }
+    if precision.coefficient_bits <= 15
+        && simd::inverse_dct(coeffs, log2_size, precision.shift, columns, rows)
+    {
+        return;
+    }
+    safe_dct(coeffs, log2_size, precision, columns, rows);
+}
+
+fn safe_dct(coeffs: &mut [i32], log2_size: u32, precision: Precision, columns: usize, rows: usize) {
     match log2_size {
         2 => inverse_2d::<4>(coeffs, precision, columns, rows, idct),
         3 => inverse_2d::<8>(coeffs, precision, columns, rows, idct),
@@ -155,6 +165,12 @@ pub(crate) fn inverse_dct(
 
 /// The 4x4 sine transform used for intra luma blocks.
 pub(crate) fn inverse_dst(coeffs: &mut [i32], precision: Precision) {
+    if precision.coefficient_bits > 15 || !simd::inverse_dst(coeffs, precision.shift) {
+        safe_dst(coeffs, precision);
+    }
+}
+
+fn safe_dst(coeffs: &mut [i32], precision: Precision) {
     inverse_2d::<4>(coeffs, precision, 4, 4, |s, _| idst(s));
 }
 
@@ -212,6 +228,44 @@ mod tests {
         check::<8>();
         check::<16>();
         check::<32>();
+    }
+
+    #[test]
+    fn vector_code_matches_safe_code() {
+        let mut seed = 5u64;
+        let mut random = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for round in 0..2000 {
+            let log2 = 2 + round % 4;
+            let size = 1usize << log2;
+            let (columns, rows) =
+                (1 + random(size as u64) as usize, 1 + random(size as u64) as usize);
+            let mut coeffs = vec![0; size * size];
+            for y in 0..rows {
+                for x in 0..columns {
+                    coeffs[y * size + x] = match random(4) {
+                        0 => [-32768, 32767][random(2) as usize],
+                        1 => 0,
+                        _ => random(65536) as i32 - 32768,
+                    };
+                }
+            }
+            let precision = Precision::new(8 + random(5) as u32, 15);
+            let [mut a, mut b] = [coeffs.clone(), coeffs.clone()];
+            if simd::inverse_dct(&mut a, log2, precision.shift, columns, rows) {
+                safe_dct(&mut b, log2, precision, columns, rows);
+                assert_eq!(a, b, "size {size}, {columns} x {rows} coefficients");
+            }
+            if log2 == 2 {
+                let [mut a, mut b] = [coeffs.clone(), coeffs];
+                if simd::inverse_dst(&mut a, precision.shift) {
+                    safe_dst(&mut b, precision);
+                    assert_eq!(a, b);
+                }
+            }
+        }
     }
 
     #[test]
