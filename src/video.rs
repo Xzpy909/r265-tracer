@@ -1,0 +1,144 @@
+use crate::container::Container;
+use crate::decoder::Decoder;
+use crate::error::{Error, Result};
+use crate::{Frame, Options};
+use std::io::{Read, Seek};
+
+/// Decodes the H.265 track of an MP4, MOV, MKV or WebM file.
+///
+/// ```no_run
+/// let file = std::fs::File::open("video.mp4").unwrap();
+/// let mut video = r265_tracer::Video::open(file, r265_tracer::Options::default())?;
+/// video.seek(5_000_000_000)?; // 5 seconds
+/// while let Some(frame) = video.next_frame()? {
+///     println!("{} x {} at {:?} ns", frame.width, frame.height, frame.timestamp);
+/// }
+/// # Ok::<(), r265_tracer::Error>(())
+/// ```
+pub struct Video<R> {
+    container: Container<R>,
+    decoder: Decoder,
+    /// Time that a jump is heading for.
+    target: Option<i64>,
+    /// Frame to hand out next, unless a later one is nearer to the target.
+    held: Option<Frame>,
+    ended: bool,
+    any_frame: bool,
+    /// First error, in case there is nothing else to report.
+    problem: Option<Error>,
+}
+
+impl<R: Read + Seek> Video<R> {
+    /// Opens a file. The format is recognized by its contents.
+    pub fn open(reader: R, options: Options) -> Result<Video<R>> {
+        let mut video = Video {
+            container: Container::open(reader)?,
+            decoder: Decoder::new(options),
+            target: None,
+            held: None,
+            ended: false,
+            any_frame: false,
+            problem: None,
+        };
+        video.push_parameter_sets()?;
+        Ok(video)
+    }
+
+    /// The file, for its properties.
+    pub fn container(&self) -> &Container<R> {
+        &self.container
+    }
+
+    /// Returns the next frame in the order of presentation, or `None` at the
+    /// end. [`Frame::timestamp`] is in nanoseconds.
+    ///
+    /// Damage in the file is no error as long as there are frames: those that
+    /// suffer from it have [`Frame::damaged`] set.
+    pub fn next_frame(&mut self) -> Result<Option<Frame>> {
+        loop {
+            if self.target.is_none() {
+                if let Some(frame) = self.held.take() {
+                    return Ok(Some(frame));
+                }
+            }
+            if let Some(frame) = self.decoder.next_frame() {
+                self.any_frame = true;
+                let timestamp = frame.timestamp.unwrap_or(0);
+                if !self.container.is_shown(timestamp) {
+                    continue;
+                }
+                if self.target.is_some_and(|target| timestamp > target) {
+                    self.target = None;
+                }
+                // Gives way to this frame, and is dropped if still too early.
+                let previous = self.held.replace(frame);
+                if self.target.is_none() && previous.is_some() {
+                    return Ok(previous);
+                }
+                continue;
+            }
+            if self.ended {
+                if self.held.is_some() {
+                    return Ok(self.held.take());
+                }
+                let problem = self.problem.take().filter(|_| !self.any_frame);
+                return problem.map_or(Ok(None), Err);
+            }
+            self.decode_packet()?;
+        }
+    }
+
+    /// Goes to the frame that is on the screen at `time`, in nanoseconds: the
+    /// next frame is the last one that does not start later.
+    ///
+    /// This decodes all frames since the key frame before it. To jump faster
+    /// but less exactly, use a [`Container`] and a [`Decoder`].
+    pub fn seek(&mut self, time: i64) -> Result<()> {
+        self.held = None;
+        self.decoder.reset();
+        self.container.seek(time)?;
+        self.push_parameter_sets()?;
+        self.target = Some(time);
+        self.ended = false;
+        Ok(())
+    }
+
+    fn push_parameter_sets(&mut self) -> Result<()> {
+        for set in self.container.parameter_sets() {
+            let result = self.decoder.push_nal(set);
+            note(result, &mut self.problem)?;
+        }
+        Ok(())
+    }
+
+    fn decode_packet(&mut self) -> Result<()> {
+        match self.container.next_packet() {
+            Ok(Some(packet)) => {
+                self.decoder.set_timestamp(Some(packet.timestamp));
+                for nal in packet.nals() {
+                    note(self.decoder.push_nal(nal), &mut self.problem)?;
+                }
+                self.decoder.end_picture();
+                Ok(())
+            }
+            Ok(None) => {
+                self.decoder.flush();
+                self.ended = true;
+                Ok(())
+            }
+            Err(error) => note(Err(error), &mut self.problem),
+        }
+    }
+}
+
+/// Passes on errors that make it pointless to continue and remembers others.
+fn note(result: Result<()>, problem: &mut Option<Error>) -> Result<()> {
+    match result {
+        Err(error @ (Error::Unsupported(_) | Error::TooLarge | Error::Io(_))) => Err(error),
+        Err(error) => {
+            problem.get_or_insert(error);
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
+}

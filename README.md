@@ -9,6 +9,19 @@
 
 H.265 (HEVC) video decoder in pure Rust. No dependencies, no unsafe code.
 
+To play a file:
+
+```rust
+let file = std::fs::File::open("video.mp4")?;
+let mut video = r265_tracer::Video::open(file, r265_tracer::Options::default())?;
+video.seek(5_000_000_000)?; // 5 seconds, in nanoseconds
+while let Some(frame) = video.next_frame()? {
+    // frame.timestamp, frame.width, frame.height, frame.planes
+}
+```
+
+To decode a raw stream, or data from elsewhere:
+
 ```rust
 let mut decoder = r265_tracer::Decoder::new(r265_tracer::Options::default());
 for nal in r265_tracer::split_annex_b(&stream) {
@@ -34,25 +47,29 @@ For video players:
   be noticed with `Options::verify_hashes`, if the stream has hashes.
 - `set_timestamp` attaches a timestamp to a picture, which its frame brings
   back in output order.
-- To seek, call `reset` and go on with a key frame (`starts_key_frame`).
+- `Video::seek` finds the exact frame. With a `Decoder` alone, call `reset` and
+  go on with a key frame (`starts_key_frame`).
+- `Container` reads a file without decoding it. It also has the duration, and
+  the rotation that phones store with their videos. There is no audio.
 
-To try it on a raw stream:
+To try it on a file or a raw stream:
 
-    cargo run --release --example h265dec -- video.hevc video.yuv
+    cargo run --release --example h265dec -- video.mp4 video.yuv
 
 ## What works
 
 | Area | Supported |
 | --- | --- |
-| Input | raw H.265 streams (Annex B) or single NAL units |
+| Input | MP4, MOV (also fragmented), MKV and WebM files, raw H.265 streams (Annex B), single NAL units |
 | Profiles | Main, Main 10 and Main Still Picture: 8 and 10 bits, 4:2:0 |
 | Range extensions | 4:0:0, 4:2:0, 4:2:2 and 4:4:4 with 8 to 12 bits and all coding tools |
 | Metadata | colour description, HDR10 mastering display and light levels, HLG signalling |
 | Start | at any key frame (IDR, BLA or CRA) or recovery point, or anywhere with `Options::start_anywhere` |
 
-Not supported yet: MP4 and MKV files, more than 12 bits per sample and screen
-content coding. Of scalable and multiview streams only the base layer is
-decoded.
+Not supported: more than 12 bits per sample, screen content coding, encrypted
+files and zlib compression in MKV files. Of an MP4 edit list, only the start
+delay and a single part count. Of scalable and multiview streams only the base
+layer is decoded.
 
 The code is not optimized yet and uses one thread. The
 [milestones](https://github.com/Xzpy909/r265-tracer/milestones) show what
@@ -62,7 +79,7 @@ comes next.
 
 `cargo test` compares the frames of short streams with the output of FFmpeg
 and libde265, and feeds damaged streams to the decoder. `FUZZ_ROUNDS=5000
-cargo test --release damaged` runs more of the latter.
+cargo test --release damaged` runs more of the latter. The same goes for files.
 
 `python3 tests/tools/conformance.py <directory>` downloads 178 of the public
 conformance streams, 32 of them for the range extensions, and compares every
