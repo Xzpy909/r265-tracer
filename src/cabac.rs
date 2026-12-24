@@ -33,7 +33,15 @@ pub(crate) const REF_IDX: usize = 150;
 pub(crate) const MVP_FLAG: usize = 152;
 pub(crate) const MVD_GREATER0: usize = 153;
 pub(crate) const MVD_GREATER1: usize = 154;
-pub(crate) const NUM_CONTEXTS: usize = 155;
+/// Contexts of sig_coeff_flag in blocks without transform.
+pub(crate) const SIG_COEFF_SKIP: usize = 155;
+pub(crate) const EXPLICIT_RDPCM: usize = 157;
+pub(crate) const EXPLICIT_RDPCM_DIR: usize = 159;
+pub(crate) const CU_CHROMA_QP_OFFSET: usize = 161;
+pub(crate) const CU_CHROMA_QP_OFFSET_IDX: usize = 162;
+pub(crate) const RES_SCALE_ABS: usize = 163;
+pub(crate) const RES_SCALE_SIGN: usize = 171;
+pub(crate) const NUM_CONTEXTS: usize = 173;
 
 /// Initial values for initType 0 (I slices), 1 and 2.
 #[rustfmt::skip]
@@ -66,6 +74,11 @@ const INIT_VALUES: [[u8; NUM_CONTEXTS]; 3] = [[
     // Not used in I slices.
     154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154,
     154, 154,
+    141, 111,                          // sig_coeff_flag without transform, luma and chroma
+    139, 139, 139, 139,                // explicit_rdpcm_flag, explicit_rdpcm_dir_flag
+    154, 154,                          // cu_chroma_qp_offset_flag, cu_chroma_qp_offset_idx
+    154, 154, 154, 154, 154, 154, 154, 154, // log2_res_scale_abs_plus1
+    154, 154,                          // res_scale_sign_flag
 ], [
     153,                               // sao_merge_left_flag, sao_merge_up_flag
     185,                               // sao_type_idx
@@ -102,6 +115,11 @@ const INIT_VALUES: [[u8; NUM_CONTEXTS]; 3] = [[
     153, 153,                          // ref_idx_l0, ref_idx_l1
     168,                               // mvp_l0_flag, mvp_l1_flag
     140, 198,                          // abs_mvd_greater0_flag, abs_mvd_greater1_flag
+    140, 140,                          // sig_coeff_flag without transform, luma and chroma
+    139, 139, 139, 139,                // explicit_rdpcm_flag, explicit_rdpcm_dir_flag
+    154, 154,                          // cu_chroma_qp_offset_flag, cu_chroma_qp_offset_idx
+    154, 154, 154, 154, 154, 154, 154, 154, // log2_res_scale_abs_plus1
+    154, 154,                          // res_scale_sign_flag
 ], [
     153,                               // sao_merge_left_flag, sao_merge_up_flag
     160,                               // sao_type_idx
@@ -138,6 +156,11 @@ const INIT_VALUES: [[u8; NUM_CONTEXTS]; 3] = [[
     153, 153,                          // ref_idx_l0, ref_idx_l1
     168,                               // mvp_l0_flag, mvp_l1_flag
     169, 198,                          // abs_mvd_greater0_flag, abs_mvd_greater1_flag
+    140, 140,                          // sig_coeff_flag without transform, luma and chroma
+    139, 139, 139, 139,                // explicit_rdpcm_flag, explicit_rdpcm_dir_flag
+    154, 154,                          // cu_chroma_qp_offset_flag, cu_chroma_qp_offset_idx
+    154, 154, 154, 154, 154, 154, 154, 154, // log2_res_scale_abs_plus1
+    154, 154,                          // res_scale_sign_flag
 ]];
 
 #[rustfmt::skip]
@@ -197,19 +220,40 @@ impl Context {
     }
 }
 
-pub(crate) type Contexts = [Context; NUM_CONTEXTS];
+/// Everything that adapts to the bins decoded so far.
+#[derive(Clone, Copy)]
+pub(crate) struct Contexts {
+    bins: [Context; NUM_CONTEXTS],
+    /// Statistics for the binarization of large coefficients (StatCoeff).
+    pub levels: [u8; 4],
+}
+
+impl std::ops::Index<usize> for Contexts {
+    type Output = Context;
+
+    fn index(&self, i: usize) -> &Context {
+        &self.bins[i]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Contexts {
+    fn index_mut(&mut self, i: usize) -> &mut Context {
+        &mut self.bins[i]
+    }
+}
 
 /// Context initialization for a slice (9.3.2.2).
 pub(crate) fn init_contexts(init_type: usize, slice_qp: i32) -> Contexts {
     let qp = slice_qp.clamp(0, 51);
-    INIT_VALUES[init_type].map(|v| {
+    let bins = INIT_VALUES[init_type].map(|v| {
         let slope = (v >> 4) as i32 * 5 - 45;
         let offset = ((v & 15) as i32 * 8) - 16;
         let pre = (((slope * qp) >> 4) + offset).clamp(1, 126);
         let mps = pre > 63;
         let state = if mps { pre - 64 } else { 63 - pre };
         Context((state as u8) << 1 | mps as u8)
-    })
+    });
+    Contexts { bins, levels: [0; 4] }
 }
 
 /// Arithmetic decoding engine (9.3.4.3).
@@ -330,6 +374,15 @@ impl<'a> Cabac<'a> {
     /// Reads `n` bypass bins as a fixed-length code (at most 32).
     pub fn bypass_bits(&mut self, n: u32) -> u32 {
         (0..n).fold(0, |v, _| v << 1 | self.bypass() as u32)
+    }
+
+    /// Prepares for bypass bins that can be read several at a time (9.3.4.3.6).
+    pub fn align_bypass(&mut self) {
+        #[cfg(test)]
+        if let Some(g) = &mut self.generator {
+            return g.align_bypass();
+        }
+        self.range = 256;
     }
 
     pub fn pcm_flag(&mut self) -> bool {

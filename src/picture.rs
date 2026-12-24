@@ -6,7 +6,7 @@ use crate::hash::PictureHash;
 use crate::motion::Motion;
 use crate::params::{CtbLayout, Sps};
 use crate::slice::SliceHeader;
-use crate::{HashCheck, Plane};
+use crate::{HashCheck, Hdr, Plane};
 use std::sync::Arc;
 
 pub(crate) const NOT_DECODED: u32 = u32::MAX;
@@ -36,6 +36,7 @@ pub(crate) struct Picture {
     pub timestamp: Option<i64>,
     /// Whether decoding can start here.
     pub key: bool,
+    pub hdr: Hdr,
     /// If the picture is not as the encoder intended: number in decoding
     /// order of the latest picture whose loss or damage has an effect on it.
     pub damaged: Option<u64>,
@@ -92,6 +93,7 @@ impl Picture {
             poc,
             timestamp: None,
             key: false,
+            hdr: Hdr::default(),
             damaged: None,
             hash: HashCheck::None,
             hash_expected: None,

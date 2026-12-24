@@ -10,6 +10,7 @@ use crate::params::{CtbLayout, Pcm, Pps, Sps};
 use crate::picture::{Picture, Sao, SaoMode, NOT_DECODED};
 use crate::residual::{self, ResidualParams};
 use crate::slice::{SliceHeader, SliceType};
+use crate::transform::Precision;
 use crate::{transform, ChromaFormat};
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use std::sync::Arc;
 pub(crate) struct Carry {
     contexts: Contexts,
     qp: i32,
+    chroma_qp_offsets: [i32; 2],
     next_ts: usize,
 }
 
@@ -59,6 +61,8 @@ struct CodingUnit {
     max_transform_depth: u32,
     luma_modes: [u8; 4],
     chroma_modes: [u8; 4],
+    /// Whether chroma may be predicted from the luma residual.
+    cross_component: [bool; 4],
 }
 
 /// How a coding unit is divided into prediction blocks (PartMode).
@@ -100,7 +104,12 @@ pub(crate) struct SliceDecoder<'a> {
     qp_delta_coded: bool,
     /// QpY of the current coding unit.
     qp: i32,
+    /// QP offsets for Cb and Cr that the coding unit has chosen.
+    chroma_qp_offsets: [i32; 2],
+    chroma_qp_offsets_coded: bool,
     coeffs: [i32; 32 * 32],
+    /// Residual of the last luma block, if chroma may be predicted from it.
+    luma_residual: Vec<i32>,
     /// Reference picture lists.
     refs: &'a [Vec<Arc<Picture>>; 2],
     scratch: Scratch,
@@ -136,6 +145,7 @@ impl<'a> SliceDecoder<'a> {
         carry: Option<Carry>,
     ) -> Result<Self> {
         let mut last_qp = header.qp;
+        let mut chroma_qp_offsets = [0; 2];
         let mut ctx = cabac::init_contexts(header.init_type(), header.qp);
         if header.dependent {
             let carry = carry.ok_or(Error::Invalid("dependent slice without a slice"))?;
@@ -143,6 +153,7 @@ impl<'a> SliceDecoder<'a> {
                 return Err(Error::Invalid("gap before a dependent slice"));
             }
             last_qp = carry.qp;
+            chroma_qp_offsets = carry.chroma_qp_offsets;
             ctx = carry.contexts;
         }
         Ok(SliceDecoder {
@@ -160,7 +171,10 @@ impl<'a> SliceDecoder<'a> {
             qp_delta: 0,
             qp_delta_coded: false,
             qp: header.qp,
+            chroma_qp_offsets,
+            chroma_qp_offsets_coded: false,
             coeffs: [0; 32 * 32],
+            luma_residual: Vec::new(),
             refs,
             scratch: Scratch::new(),
         })
@@ -231,7 +245,12 @@ impl<'a> SliceDecoder<'a> {
             }
         }
         self.cabac.check()?;
-        Ok(Carry { contexts: self.ctx, qp: self.last_qp, next_ts: ts })
+        Ok(Carry {
+            contexts: self.ctx,
+            qp: self.last_qp,
+            chroma_qp_offsets: self.chroma_qp_offsets,
+            next_ts: ts,
+        })
     }
 
     fn bin(&mut self, ctx: usize) -> bool {
@@ -310,7 +329,8 @@ impl<'a> SliceDecoder<'a> {
                 }
                 SaoMode::Off => {}
             }
-            params[c] = Sao { mode, offsets };
+            let shift = self.pps.tools.sao_shift[(c > 0) as usize];
+            params[c] = Sao { mode, offsets: offsets.map(|o| o << shift) };
         }
         self.pic.sao[ctb] = params;
     }
@@ -335,6 +355,11 @@ impl<'a> SliceDecoder<'a> {
             }
         } else if depth == 0 {
             self.start_quantization_group(x, y);
+        }
+        if let Some(offsets) = &self.pps.tools.chroma_qp_offsets {
+            if log2 + offsets.depth >= self.sps.ctb_log2 {
+                self.chroma_qp_offsets_coded = false;
+            }
         }
         if !split {
             return self.coding_unit(x, y, log2, depth);
@@ -466,6 +491,7 @@ impl<'a> SliceDecoder<'a> {
                 max_transform_depth,
                 luma_modes: [intra::DC; 4],
                 chroma_modes: [intra::DC; 4],
+                cross_component: [true; 4],
             };
             self.transform_tree(&cu, (x, y), (x, y), log2, 0, 0, [[true; 2]; 2])?;
         } else {
@@ -708,6 +734,7 @@ impl<'a> SliceDecoder<'a> {
             Picture::fill(&mut self.pic.intra_mode, self.pic.stride4, px, py, size, mode);
         }
         let mut chroma_modes = [intra::DC; 4];
+        let mut cross_component = [true; 4];
         let chroma_parts = match self.sps.chroma {
             ChromaFormat::Monochrome => 0,
             ChromaFormat::Yuv444 => parts,
@@ -717,6 +744,7 @@ impl<'a> SliceDecoder<'a> {
             let luma = luma_modes[i];
             let mut mode = luma;
             if self.bin(cabac::INTRA_CHROMA_PRED_MODE) {
+                cross_component[i] = false;
                 let index = self.cabac.bypass_bits(2) as usize;
                 mode = [intra::PLANAR, intra::VERTICAL, intra::HORIZONTAL, intra::DC][index];
                 if mode == luma {
@@ -730,6 +758,7 @@ impl<'a> SliceDecoder<'a> {
         }
         for i in chroma_parts.max(1)..4 {
             chroma_modes[i] = chroma_modes[0];
+            cross_component[i] = cross_component[0];
         }
         for i in parts..4 {
             luma_modes[i] = luma_modes[0];
@@ -742,6 +771,7 @@ impl<'a> SliceDecoder<'a> {
             max_transform_depth: self.sps.max_transform_depth_intra + nxn as u32,
             luma_modes,
             chroma_modes,
+            cross_component,
         }
     }
 
@@ -843,8 +873,15 @@ impl<'a> SliceDecoder<'a> {
         {
             self.cu_qp_delta()?;
         }
+        if self.header.cu_chroma_qp_offsets
+            && any_chroma
+            && !cu.bypass
+            && !self.chroma_qp_offsets_coded
+        {
+            self.cu_chroma_qp_offset();
+        }
         self.mark_transform_edges(x, y, log2, cbf_luma);
-        self.block(cu, 0, x, y, log2, cu.luma_modes[part], cbf_luma)?;
+        self.block(cu, 0, x, y, log2, cu.luma_modes[part], cbf_luma, 0)?;
         Picture::fill(&mut self.pic.decoded, self.pic.stride4, x, y, 1 << log2, true);
 
         let format = self.sps.chroma;
@@ -862,10 +899,15 @@ impl<'a> SliceDecoder<'a> {
             return Ok(());
         };
         let mode = cu.chroma_modes[if format == ChromaFormat::Yuv444 { part } else { 0 }];
+        let cross_component = self.pps.tools.cross_component
+            && format == ChromaFormat::Yuv444
+            && cbf_luma
+            && cu.cross_component[part];
         for c in 0..2 {
+            let luma_scale = if cross_component { self.cross_component_scale(c) } else { 0 };
             let blocks = if format == ChromaFormat::Yuv422 { 2 } else { 1 };
             for (i, &cbf) in cbf[c][..blocks].iter().enumerate() {
-                self.block(cu, c + 1, x / sx, y / sy + (i << log2), log2, mode, cbf)?;
+                self.block(cu, c + 1, x / sx, y / sy + (i << log2), log2, mode, cbf, luma_scale)?;
             }
         }
         Ok(())
@@ -900,6 +942,36 @@ impl<'a> SliceDecoder<'a> {
         Ok(())
     }
 
+    /// cu_chroma_qp_offset_flag and cu_chroma_qp_offset_idx
+    fn cu_chroma_qp_offset(&mut self) {
+        let Some(offsets) = &self.pps.tools.chroma_qp_offsets else { return };
+        self.chroma_qp_offsets = [0; 2];
+        if self.bin(cabac::CU_CHROMA_QP_OFFSET) {
+            let mut index = 0;
+            while index + 1 < offsets.list.len() && self.bin(cabac::CU_CHROMA_QP_OFFSET_IDX) {
+                index += 1;
+            }
+            self.chroma_qp_offsets = offsets.list[index];
+        }
+        self.chroma_qp_offsets_coded = true;
+    }
+
+    /// cross_comp_pred(): eighths of the luma residual to add to the
+    /// residual of chroma component `c`.
+    fn cross_component_scale(&mut self, c: usize) -> i32 {
+        let mut log2 = 0;
+        while log2 < 4 && self.bin(cabac::RES_SCALE_ABS + 4 * c + log2) {
+            log2 += 1;
+        }
+        if log2 == 0 {
+            0
+        } else if self.bin(cabac::RES_SCALE_SIGN + c) {
+            -(1 << (log2 - 1))
+        } else {
+            1 << (log2 - 1)
+        }
+    }
+
     fn update_qp(&mut self) {
         let offset = 6 * (self.sps.bit_depth_luma as i32 - 8);
         self.qp =
@@ -911,8 +983,8 @@ impl<'a> SliceDecoder<'a> {
         let offset = 6 * (self.sps.bit_depth(c) as i32 - 8);
         let component_offset = match c {
             0 => return self.qp + offset,
-            1 => self.pps.cb_qp_offset + self.header.cb_qp_offset,
-            _ => self.pps.cr_qp_offset + self.header.cr_qp_offset,
+            1 => self.pps.cb_qp_offset + self.header.cb_qp_offset + self.chroma_qp_offsets[0],
+            _ => self.pps.cr_qp_offset + self.header.cr_qp_offset + self.chroma_qp_offsets[1],
         };
         let index = (self.qp + component_offset).clamp(-offset, 57);
         chroma_qp(self.sps.chroma, index) + offset
@@ -981,7 +1053,8 @@ impl<'a> SliceDecoder<'a> {
     }
 
     /// Predicts one transform block and adds its residual. Coordinates are
-    /// in samples of component `c`.
+    /// in samples of component `c`. `luma_scale` tells how much of the luma
+    /// residual to add, see `cross_component_scale`.
     #[allow(clippy::too_many_arguments)]
     fn block(
         &mut self,
@@ -992,6 +1065,7 @@ impl<'a> SliceDecoder<'a> {
         log2: u32,
         mode: u8,
         coded: bool,
+        luma_scale: i32,
     ) -> Result<()> {
         let size = 1usize << log2;
         let is_luma = c == 0;
@@ -1008,15 +1082,45 @@ impl<'a> SliceDecoder<'a> {
                 mode,
                 bit_depth,
                 is_luma,
-                smoothing: full_resolution,
+                smoothing: full_resolution && !self.sps.tools.intra_smoothing_disabled,
                 strong_smoothing: self.sps.strong_intra_smoothing,
+                edge_filter: !(self.sps.tools.implicit_rdpcm && cu.bypass),
             };
             intra::predict(&info, &mut neighbours, &mut self.pic.planes[c].data[start..], stride);
         }
-        if !coded {
+        if coded {
+            self.residual(cu, c, log2, mode)?;
+        } else if luma_scale == 0 {
             return Ok(());
         }
+        let coeffs = &mut self.coeffs[..size * size];
+        if luma_scale != 0 {
+            let depths = (self.sps.bit_depth_luma, bit_depth);
+            for (d, &luma) in coeffs.iter_mut().zip(&self.luma_residual) {
+                *d += ((luma_scale as i64 * luma as i64) << depths.1 >> depths.0 >> 3) as i32;
+            }
+        }
+        if is_luma && self.pps.tools.cross_component {
+            self.luma_residual.clear();
+            self.luma_residual.extend_from_slice(coeffs);
+        }
+        let max = (1i32 << bit_depth) - 1;
+        let data = &mut self.pic.planes[c].data[start..];
+        for (row, residual) in coeffs.chunks_exact(size).enumerate() {
+            for (d, &r) in data[row * stride..][..size].iter_mut().zip(residual) {
+                *d = (*d as i32 + r).clamp(0, max) as u16;
+            }
+        }
+        coeffs.fill(0);
+        Ok(())
+    }
 
+    /// Reads the coefficients of a block and leaves its residual in `coeffs`.
+    fn residual(&mut self, cu: &CodingUnit, c: usize, log2: u32, mode: u8) -> Result<()> {
+        let is_luma = c == 0;
+        let full_resolution = is_luma || self.sps.chroma == ChromaFormat::Yuv444;
+        let bit_depth = self.sps.bit_depth(c);
+        let precision = Precision::new(bit_depth, self.sps.coefficient_bits(c));
         let matrix = if cu.intra { c } else { c + 3 };
         let scaling = self
             .sps
@@ -1028,31 +1132,35 @@ impl<'a> SliceDecoder<'a> {
             is_luma,
             scan: if cu.intra { residual::scan_index(log2, full_resolution, mode) } else { 0 },
             sign_data_hiding: self.pps.sign_data_hiding,
-            transform_skip_enabled: self.pps.transform_skip,
+            transform_skip_log2: self
+                .pps
+                .transform_skip
+                .then_some(self.pps.tools.transform_skip_log2),
+            intra_mode: cu.intra.then_some(mode),
+            tools: self.sps.tools,
             bypass: cu.bypass,
             qp: self.component_qp(c),
             bit_depth,
+            precision,
             scaling,
         };
-        let coeffs = &mut self.coeffs[..size * size];
+        let coeffs = &mut self.coeffs[..1 << (2 * log2)];
         let result = residual::decode(&mut self.cabac, &mut self.ctx, &params, coeffs)?;
-        if !cu.bypass {
-            if result.transform_skip {
-                transform::transform_skip(coeffs, bit_depth);
-            } else if cu.intra && is_luma && log2 == 2 {
-                transform::inverse_dst(coeffs, bit_depth);
-            } else {
-                transform::inverse_dct(coeffs, log2, bit_depth, result.columns, result.rows);
+        if cu.bypass || result.transform_skip {
+            if self.sps.tools.transform_skip_rotation && cu.intra && log2 == 2 {
+                coeffs.reverse();
             }
-        }
-        let max = (1i32 << bit_depth) - 1;
-        let data = &mut self.pic.planes[c].data[start..];
-        for (row, residual) in coeffs.chunks_exact(size).enumerate() {
-            for (d, &r) in data[row * stride..][..size].iter_mut().zip(residual) {
-                *d = (*d as i32 + r).clamp(0, max) as u16;
+            if !cu.bypass {
+                transform::transform_skip(coeffs, log2, precision);
             }
+            if let Some(direction) = result.differences {
+                transform::accumulate(coeffs, 1 << log2, direction);
+            }
+        } else if cu.intra && is_luma && log2 == 2 {
+            transform::inverse_dst(coeffs, precision);
+        } else {
+            transform::inverse_dct(coeffs, log2, precision, result.columns, result.rows);
         }
-        coeffs.fill(0);
         Ok(())
     }
 

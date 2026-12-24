@@ -179,6 +179,10 @@ impl Generator {
         bin
     }
 
+    pub fn align_bypass(&mut self) {
+        self.range = 256;
+    }
+
     pub fn terminate(&mut self, bin: bool) -> bool {
         self.range -= 2;
         if bin {
@@ -260,7 +264,15 @@ fn scaling_lists(w: &mut BitWriter, rng: &mut Rng) {
     }
 }
 
+/// Seeds from here on use the coding tools of the range extensions.
+const FIRST_EXTENDED: u64 = 100_000;
+
 struct Config {
+    /// Range extension tools are in use, except for those that FFmpeg and
+    /// libde265 ignore: extended precision and bypass alignment.
+    extended: bool,
+    /// Those two as well.
+    all_tools: bool,
     ctb_log2: u32,
     wavefront: bool,
     tiles: Option<(Vec<u32>, Vec<u32>)>,
@@ -362,7 +374,15 @@ fn sps(rng: &mut Rng, c: &Config, width: u32, height: u32, min_cb: u32) -> Vec<u
     w.bit(c.temporal_mvp);
     w.bit(rng.chance(50));
     w.bit(false);
-    w.bit(false);
+    w.bit(c.extended);
+    if c.extended {
+        w.bits(0b1000_0000, 8);
+        for tool in 0..9 {
+            // extended_precision_processing_flag, cabac_bypass_alignment_enabled_flag
+            let allowed = c.all_tools || !matches!(tool, 4 | 8);
+            w.bit(allowed && rng.chance(50));
+        }
+    }
     w.trailing();
     w.bytes
 }
@@ -380,7 +400,8 @@ fn pps(rng: &mut Rng, c: &Config, sps: &Sps, min_cb: u32) -> Vec<u8> {
     w.ue(0);
     w.se(c.init_qp - 26);
     w.bit(rng.chance(50));
-    w.bit(rng.chance(50));
+    let transform_skip = rng.chance(50);
+    w.bit(transform_skip);
     let qp_delta = rng.chance(60);
     w.bit(qp_delta);
     if qp_delta {
@@ -421,7 +442,26 @@ fn pps(rng: &mut Rng, c: &Config, sps: &Sps, min_cb: u32) -> Vec<u8> {
     w.bit(c.lists_modification);
     w.ue(rng.below(c.ctb_log2 - 1)); // parallel merge level
     w.bit(false);
-    w.bit(false);
+    w.bit(c.extended);
+    if c.extended {
+        w.bits(0b1000_0000, 8);
+        if transform_skip {
+            w.ue(rng.below(sps.max_tb_log2 - 1));
+        }
+        w.bit(c.chroma == 3 && rng.chance(60));
+        let qp_offsets = c.chroma != 0 && rng.chance(50);
+        w.bit(qp_offsets);
+        if qp_offsets {
+            w.ue(rng.below(c.ctb_log2 - min_cb + 1));
+            let count = rng.below(6);
+            w.ue(count);
+            for _ in 0..2 * (count + 1) {
+                w.se(rng.range(-12, 12));
+            }
+        }
+        w.ue(rng.below(c.depth_luma.max(10) - 9));
+        w.ue(rng.below(c.depth_luma.max(10) - 9));
+    }
     w.trailing();
     w.bytes
 }
@@ -558,7 +598,14 @@ fn write_references(w: &mut BitWriter, c: &Config, plan: &PicturePlan) {
 }
 
 /// Writes the part of a slice header that only P and B slices have.
-fn write_inter_fields(w: &mut BitWriter, rng: &mut Rng, c: &Config, plan: &PicturePlan, b: bool) {
+fn write_inter_fields(
+    w: &mut BitWriter,
+    rng: &mut Rng,
+    c: &Config,
+    sps: &Sps,
+    plan: &PicturePlan,
+    b: bool,
+) {
     let total = plan.used(0).len() as u32;
     let lists = if b { 2 } else { 1 };
     // Draw lists until the collocated picture is in one of them.
@@ -614,6 +661,8 @@ fn write_inter_fields(w: &mut BitWriter, rng: &mut Rng, c: &Config, plan: &Pictu
     }
     if c.weighted[b as usize] {
         let has_chroma = c.chroma != 0;
+        let high_precision = sps.tools.high_precision_offsets;
+        let half = if high_precision { 1 << (c.depth_luma - 1) } else { 128 };
         let luma = rng.below(8);
         w.ue(luma);
         if has_chroma {
@@ -629,12 +678,12 @@ fn write_inter_fields(w: &mut BitWriter, rng: &mut Rng, c: &Config, plan: &Pictu
             for [luma, chroma] in flags {
                 if luma {
                     w.se(rng.range(-60, 60));
-                    w.se(rng.range(-128, 127));
+                    w.se(rng.range(-half, half - 1));
                 }
                 if chroma {
                     for _ in 0..2 {
                         w.se(rng.range(-60, 60));
-                        w.se(rng.range(-512, 511));
+                        w.se(rng.range(-4 * half, 4 * half - 1));
                     }
                 }
             }
@@ -654,12 +703,16 @@ fn generate(seed: u64) -> Option<Vec<u8>> {
     let height = (8 + rng.below(200)).div_ceil(unit) * unit;
     let in_ctbs = |v: u32| v.div_ceil(1 << ctb_log2);
     let parallel = rng.below(3);
+    let extended = seed >= FIRST_EXTENDED;
     let config = Config {
+        extended,
+        all_tools: extended && seed % 4 == 0,
         ctb_log2,
         wavefront: parallel == 1,
         tiles: (parallel == 2 && in_ctbs(width) * in_ctbs(height) > 1)
             .then(|| (split(rng, in_ctbs(width)), split(rng, in_ctbs(height)))),
-        chroma: [1, 1, 1, 0, 2, 3][rng.below(6) as usize],
+        chroma: if extended { [0, 1, 2, 3, 3, 3] } else { [1, 1, 1, 0, 2, 3] }
+            [rng.below(6) as usize],
         depth_luma: [8, 8, 10, 12][rng.below(4) as usize],
         sao: rng.chance(60),
         dependent_slices: rng.chance(50),
@@ -791,13 +844,16 @@ fn write_picture(
                 }
             }
             if slice_type != 2 {
-                write_inter_fields(&mut w, rng, config, plan, slice_type == 0);
+                write_inter_fields(&mut w, rng, config, sps, plan, slice_type == 0);
             }
             w.se(rng.range(-8, 8));
             let limits = |pps: i32| ((-12 - pps).max(-12), (12 - pps).min(12));
             for offset in [pps.cb_qp_offset, pps.cr_qp_offset] {
                 let (min, max) = limits(offset);
                 w.se(rng.range(min, max));
+            }
+            if pps.tools.chroma_qp_offsets.is_some() {
+                w.bit(rng.chance(80));
             }
             let deblocking_override = rng.chance(50);
             w.bit(deblocking_override);
@@ -866,7 +922,7 @@ fn write_picture(
 /// The decoder must read back exactly what the generator wrote.
 #[test]
 fn round_trip() {
-    for seed in 0..300 {
+    for seed in (0..300).chain(FIRST_EXTENDED..FIRST_EXTENDED + 300) {
         let Some(stream) = generate(seed) else { continue };
         let mut decoder = Decoder::new(Options::default());
         let mut pictures = 0;

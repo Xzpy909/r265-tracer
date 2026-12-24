@@ -2,6 +2,9 @@
 
 use crate::cabac::{self, Cabac, Contexts};
 use crate::error::{Error, Result};
+use crate::intra;
+use crate::params::SpsTools;
+use crate::transform::{Differences, Precision};
 
 /// Up-right diagonal scan of a square block (6.5.3) as (x, y).
 pub(crate) fn diagonal_scan(size: usize) -> impl Iterator<Item = (usize, usize)> {
@@ -75,17 +78,23 @@ pub(crate) struct ResidualParams<'a> {
     pub is_luma: bool,
     pub scan: u8,
     pub sign_data_hiding: bool,
-    pub transform_skip_enabled: bool,
+    /// Largest block whose transform can be skipped, if any can.
+    pub transform_skip_log2: Option<u32>,
+    /// Prediction mode of an intra block.
+    pub intra_mode: Option<u8>,
+    pub tools: SpsTools,
     /// cu_transquant_bypass_flag
     pub bypass: bool,
     /// QP including the bit depth offset.
     pub qp: i32,
     pub bit_depth: u32,
+    pub precision: Precision,
     pub scaling: Option<&'a [u8]>,
 }
 
 pub(crate) struct ResidualInfo {
     pub transform_skip: bool,
+    pub differences: Option<Differences>,
     /// Size of the top left area that contains all nonzero coefficients.
     pub columns: usize,
     pub rows: usize,
@@ -101,10 +110,23 @@ pub(crate) fn decode(
 ) -> Result<ResidualInfo> {
     let log2 = p.log2_size;
     let chroma = !p.is_luma as usize;
-    let transform_skip = p.transform_skip_enabled
+    let transform_skip = p.transform_skip_log2.is_some_and(|max| log2 <= max)
         && !p.bypass
-        && log2 == 2
         && c.bin(&mut ctx[cabac::TRANSFORM_SKIP + chroma]);
+    let no_transform = transform_skip || p.bypass;
+    let differences = match p.intra_mode {
+        _ if !no_transform => None,
+        Some(intra::HORIZONTAL) if p.tools.implicit_rdpcm => Some(Differences::Horizontal),
+        Some(intra::VERTICAL) if p.tools.implicit_rdpcm => Some(Differences::Vertical),
+        None if p.tools.explicit_rdpcm && c.bin(&mut ctx[cabac::EXPLICIT_RDPCM + chroma]) => {
+            Some(if c.bin(&mut ctx[cabac::EXPLICIT_RDPCM_DIR + chroma]) {
+                Differences::Vertical
+            } else {
+                Differences::Horizontal
+            })
+        }
+        _ => None,
+    };
 
     let (last_x, last_y) = last_position(c, ctx, p);
 
@@ -114,9 +136,13 @@ pub(crate) fn decode(
     let last_sub = position_index(sub_blocks, last_x >> 2, last_y >> 2);
     let last_pos = position_index(positions, last_x & 3, last_y & 3);
 
-    let shift = p.bit_depth + log2 - 5;
+    let range = p.precision.coefficient_bits;
+    let shift = p.bit_depth + log2 + 10 - range;
     let scale = LEVEL_SCALE[(p.qp % 6) as usize] << (p.qp / 6);
     let round = 1i64 << (shift - 1);
+    // Scaling lists only apply to small blocks if there is no transform.
+    let scaling = p.scaling.filter(|_| !transform_skip || log2 == 2);
+    let statistic = 2 * (1 - chroma) + no_transform as usize;
 
     let (sig_base, sig_offset) = match (p.is_luma, log2) {
         (true, 3) => (cabac::SIG_COEFF, if p.scan == DIAGONAL { 9 } else { 15 }),
@@ -127,7 +153,7 @@ pub(crate) fn decode(
 
     let mut coded = [[false; 9]; 9];
     let mut greater1_ctx = 1usize;
-    let mut info = ResidualInfo { transform_skip, columns: 0, rows: 0 };
+    let mut info = ResidualInfo { transform_skip, differences, columns: 0, rows: 0 };
 
     for i in (0..=last_sub).rev() {
         let (xs, ys) = (sub_blocks[i].0 as usize, sub_blocks[i].1 as usize);
@@ -162,14 +188,16 @@ pub(crate) fn decode(
             } else {
                 let (x, y) = positions[n];
                 let at = (y << 2 | x) as usize;
-                let inc = if log2 == 2 {
-                    SIG_CTX_4X4[at] as usize
+                let context = if p.tools.transform_skip_context && no_transform {
+                    cabac::SIG_COEFF_SKIP + chroma
+                } else if log2 == 2 {
+                    sig_base + SIG_CTX_4X4[at] as usize
                 } else if n == 0 && i == 0 {
-                    0
+                    sig_base
                 } else {
-                    pattern[at] as usize + sub_offset
+                    sig_base + pattern[at] as usize + sub_offset
                 };
-                c.bin(&mut ctx[sig_base + inc])
+                c.bin(&mut ctx[context])
             };
             if sig {
                 significant[count] = n as u8;
@@ -204,25 +232,38 @@ pub(crate) fn decode(
             levels[k] += c.bin(&mut ctx[cabac::GREATER2 + ctx_set + 4 * chroma]) as i32;
         }
 
-        let hide_sign =
-            p.sign_data_hiding && !p.bypass && significant[0] - significant[count - 1] > 3;
+        // Level from which on a coefficient has a remainder.
+        let full = |k: usize| match first_greater1 {
+            _ if k >= 8 => 1,
+            Some(f) if f == k => 3,
+            _ => 2,
+        };
+        if p.tools.bypass_alignment && (0..count).any(|k| levels[k] == full(k)) {
+            c.align_bypass();
+        }
+
+        let hide_sign = p.sign_data_hiding
+            && !p.bypass
+            && differences.is_none()
+            && significant[0] - significant[count - 1] > 3;
         let sign_count = count - hide_sign as usize;
         let signs = c.bypass_bits(sign_count as u32) << (32 - sign_count as u32);
 
-        let mut rice = 0;
+        let persistent = p.tools.persistent_rice;
+        let mut rice = if persistent { ctx.levels[statistic] as u32 / 4 } else { 0 };
+        let mut first_remainder = true;
         let mut sum = 0;
         for (k, &n) in significant.iter().enumerate() {
-            let base = levels[k];
-            let full = match first_greater1 {
-                _ if k >= 8 => 1,
-                Some(f) if f == k => 3,
-                _ => 2,
-            };
-            let mut level = base as i64;
-            if base == full {
-                level += remaining_level(c, rice)?;
+            let mut level = levels[k] as i64;
+            if levels[k] == full(k) {
+                let remainder = remaining_level(c, rice, p.tools.extended_precision, range)?;
+                level += remainder;
+                if persistent && first_remainder {
+                    adapt(&mut ctx.levels[statistic], remainder);
+                }
+                first_remainder = false;
                 if level > 3 << rice {
-                    rice = (rice + 1).min(4);
+                    rice = if persistent { rice + 1 } else { (rice + 1).min(4) };
                 }
             }
             sum += level;
@@ -230,12 +271,12 @@ pub(crate) fn decode(
             if negative {
                 level = -level;
             }
-            // Streams must not contain levels beyond 16 bits.
+            // Streams must not contain levels beyond the range.
             #[cfg(test)]
-            if c.generator.is_some() && i16::try_from(level).is_err() {
+            if c.generator.is_some() && p.precision.clamp(level) as i64 != level {
                 return Err(Error::Invalid("coefficient level"));
             }
-            let level = level.clamp(-32768, 32767);
+            let level = p.precision.clamp(level) as i64;
 
             let x = xs << 2 | positions[n as usize].0 as usize;
             let y = ys << 2 | positions[n as usize].1 as usize;
@@ -245,13 +286,23 @@ pub(crate) fn decode(
             coeffs[at] = if p.bypass {
                 level as i32
             } else {
-                let factor = p.scaling.map_or(16, |m| m[at] as i64);
-                ((level * factor * scale + round) >> shift).clamp(-32768, 32767) as i32
+                let factor = scaling.map_or(16, |m| m[at] as i64);
+                p.precision.clamp((level * factor * scale + round) >> shift)
             };
         }
     }
     c.check()?;
     Ok(info)
+}
+
+/// Updates StatCoeff with the first remainder of a sub-block (9.3.4.2.6).
+fn adapt(statistic: &mut u8, remainder: i64) {
+    let rice = *statistic / 4;
+    if remainder >= 3 << rice {
+        *statistic += 1;
+    } else if 2 * remainder < 1 << rice && *statistic > 0 {
+        *statistic -= 1;
+    }
 }
 
 fn position_index(scan: &[(u8, u8)], x: usize, y: usize) -> usize {
@@ -293,19 +344,54 @@ fn last_position(c: &mut Cabac, ctx: &mut Contexts, p: &ResidualParams) -> (usiz
     }
 }
 
-/// coeff_abs_level_remaining (9.3.3.11)
-fn remaining_level(c: &mut Cabac, rice: u32) -> Result<i64> {
+/// coeff_abs_level_remaining (9.3.3.11). With `limited`, codes are at most 32
+/// bins long and the longest ones hold `range` bits.
+fn remaining_level(c: &mut Cabac, rice: u32, limited: bool, range: u32) -> Result<i64> {
+    // Only damaged streams have more bits than a level can have, here and below.
+    if rice > 32 {
+        return Err(Error::Invalid("coefficient level"));
+    }
     let mut prefix = 0;
     while c.bypass() {
         prefix += 1;
+        if limited && prefix == 32 - range {
+            let bits = prefix - 3;
+            return Ok((((1i64 << bits) + 2) << rice) + c.bypass_bits(range) as i64);
+        }
         if prefix > 28 {
             return Err(Error::Invalid("coefficient level"));
         }
     }
+    if rice + prefix.saturating_sub(3) > 32 {
+        return Err(Error::Invalid("coefficient level"));
+    }
     Ok(if prefix <= 3 {
-        ((prefix << rice) + c.bypass_bits(rice)) as i64
+        ((prefix as i64) << rice) + c.bypass_bits(rice) as i64
     } else {
         let bits = prefix - 3;
         (((1i64 << bits) + 2) << rice) + c.bypass_bits(bits + rice) as i64
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bins that are all ones make the largest levels, which must not
+    /// overflow the adaptation however often they come.
+    #[test]
+    fn huge_levels_are_refused() {
+        for limited in [false, true] {
+            let data = [0xff; 4096];
+            let mut c = Cabac::new(&data, 0);
+            let mut statistic = 0;
+            let result = (0..400).try_for_each(|_| {
+                let rice = statistic as u32 / 4;
+                let level = remaining_level(&mut c, rice, limited, 15)?;
+                adapt(&mut statistic, level);
+                Ok(())
+            });
+            assert_eq!(result, Err(Error::Invalid("coefficient level")));
+        }
+    }
 }

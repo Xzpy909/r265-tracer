@@ -121,6 +121,9 @@ fn expand_scaling_lists(lists: &RawLists) -> ScalingList {
     }
 }
 
+/// Largest supported number of bits per sample.
+const MAX_BIT_DEPTH: u32 = 12;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Pcm {
     pub bits_luma: u32,
@@ -155,6 +158,36 @@ pub(crate) struct LongTermCandidate {
     pub used: bool,
 }
 
+/// Coding tools of the range extensions that an SPS turns on (7.4.3.2.2).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SpsTools {
+    pub transform_skip_rotation: bool,
+    pub transform_skip_context: bool,
+    pub implicit_rdpcm: bool,
+    pub explicit_rdpcm: bool,
+    pub extended_precision: bool,
+    pub intra_smoothing_disabled: bool,
+    pub high_precision_offsets: bool,
+    pub persistent_rice: bool,
+    pub bypass_alignment: bool,
+}
+
+impl SpsTools {
+    fn parse(r: &mut BitReader) -> Result<SpsTools> {
+        Ok(SpsTools {
+            transform_skip_rotation: r.flag()?,
+            transform_skip_context: r.flag()?,
+            implicit_rdpcm: r.flag()?,
+            explicit_rdpcm: r.flag()?,
+            extended_precision: r.flag()?,
+            intra_smoothing_disabled: r.flag()?,
+            high_precision_offsets: r.flag()?,
+            persistent_rice: r.flag()?,
+            bypass_alignment: r.flag()?,
+        })
+    }
+}
+
 pub(crate) struct Sps {
     pub id: u32,
     pub chroma: ChromaFormat,
@@ -187,6 +220,7 @@ pub(crate) struct Sps {
     pub color: Option<ColorInfo>,
     /// chroma_sample_loc_type_top_field
     pub chroma_loc: u8,
+    pub tools: SpsTools,
 }
 
 impl Sps {
@@ -203,6 +237,15 @@ impl Sps {
             self.bit_depth_luma
         } else {
             self.bit_depth_chroma
+        }
+    }
+
+    /// Bits of a coefficient of component `c` without its sign.
+    pub fn coefficient_bits(&self, c: usize) -> u32 {
+        if self.tools.extended_precision {
+            (self.bit_depth(c) + 6).max(15)
+        } else {
+            15
         }
     }
 
@@ -253,7 +296,7 @@ impl Sps {
         }
         let bit_depth_luma = r.ue_max(8, "luma bit depth")? + 8;
         let bit_depth_chroma = r.ue_max(8, "chroma bit depth")? + 8;
-        if bit_depth_luma > 12 || bit_depth_chroma > 12 {
+        if bit_depth_luma.max(bit_depth_chroma) > MAX_BIT_DEPTH {
             return Err(Error::Unsupported("more than 12 bits per sample"));
         }
         let poc_lsb_bits = r.ue_max(12, "POC length")? + 4;
@@ -327,11 +370,12 @@ impl Sps {
         if r.flag()? {
             (color, chroma_loc) = parse_vui(r, max_sub_layers)?;
         }
+        let mut tools = SpsTools::default();
         if r.flag()? {
             let range_extension = r.flag()?;
             let other_extensions = r.bits(7)?;
-            if range_extension && r.bits(9)? != 0 {
-                return Err(Error::Unsupported("range extension coding tools"));
+            if range_extension {
+                tools = SpsTools::parse(r)?;
             }
             // Bit 4 is the screen content extension; it changes the CU syntax.
             if other_extensions & 0b001_0000 != 0 {
@@ -366,6 +410,7 @@ impl Sps {
             strong_intra_smoothing,
             color,
             chroma_loc,
+            tools,
         })
     }
 }
@@ -534,6 +579,46 @@ pub(crate) struct Tiles {
     spacing: TileSpacing,
 }
 
+/// QP offsets for chroma that coding units can choose from.
+pub(crate) struct ChromaQpOffsets {
+    /// diff_cu_chroma_qp_offset_depth
+    pub depth: u32,
+    /// Offsets for Cb and Cr.
+    pub list: Vec<[i32; 2]>,
+}
+
+/// Coding tools of the range extensions that a PPS turns on (7.4.3.3.2).
+pub(crate) struct PpsTools {
+    /// Largest blocks whose transform can be skipped.
+    pub transform_skip_log2: u32,
+    pub cross_component: bool,
+    pub chroma_qp_offsets: Option<ChromaQpOffsets>,
+    /// Shift of the SAO offsets for luma and for chroma.
+    pub sao_shift: [u32; 2],
+}
+
+impl PpsTools {
+    fn parse(r: &mut BitReader, transform_skip: bool) -> Result<PpsTools> {
+        let mut transform_skip_log2 = 2;
+        if transform_skip {
+            transform_skip_log2 += r.ue_max(3, "transform skip size")?;
+        }
+        let cross_component = r.flag()?;
+        let chroma_qp_offsets = if r.flag()? {
+            let depth = r.ue_max(3, "chroma QP offset depth")?;
+            let count = r.ue_max(5, "chroma QP offset count")? + 1;
+            let mut offset = || r.se_range(-12, 12, "chroma QP offset");
+            let list = (0..count).map(|_| Ok([offset()?, offset()?])).collect::<Result<_>>()?;
+            Some(ChromaQpOffsets { depth, list })
+        } else {
+            None
+        };
+        let mut shift = || r.ue_max(MAX_BIT_DEPTH - 10, "SAO offset scale");
+        let sao_shift = [shift()?, shift()?];
+        Ok(PpsTools { transform_skip_log2, cross_component, chroma_qp_offsets, sao_shift })
+    }
+}
+
 pub(crate) struct Pps {
     pub id: u32,
     pub sps_id: u32,
@@ -567,6 +652,7 @@ pub(crate) struct Pps {
     pub tc_offset: i32,
     pub scaling: Option<ScalingList>,
     pub slice_header_extension: bool,
+    pub tools: PpsTools,
 }
 
 impl Pps {
@@ -633,19 +719,17 @@ impl Pps {
         let lists_modification = r.flag()?;
         let parallel_merge_log2 = r.ue_max(4, "parallel merge level")? + 2;
         let slice_header_extension = r.flag()?;
+        let mut tools = PpsTools {
+            transform_skip_log2: 2,
+            cross_component: false,
+            chroma_qp_offsets: None,
+            sao_shift: [0; 2],
+        };
         if r.flag()? {
             let range_extension = r.flag()?;
             let other_extensions = r.bits(7)?;
             if range_extension {
-                let transform_skip_size = if transform_skip { r.ue()? } else { 0 };
-                let cross_component = r.flag()?;
-                let chroma_qp_offsets = r.flag()?;
-                if transform_skip_size != 0 || cross_component || chroma_qp_offsets {
-                    return Err(Error::Unsupported("range extension coding tools"));
-                }
-                if r.ue()? != 0 || r.ue()? != 0 {
-                    return Err(Error::Unsupported("scaled SAO offsets"));
-                }
+                tools = PpsTools::parse(r, transform_skip)?;
             }
             if other_extensions & 0b001_0000 != 0 {
                 return Err(Error::Unsupported("screen content coding"));
@@ -682,6 +766,7 @@ impl Pps {
             tc_offset,
             scaling,
             slice_header_extension,
+            tools,
         })
     }
 }

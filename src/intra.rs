@@ -30,6 +30,9 @@ pub(crate) struct BlockInfo {
     /// Whether neighbours may be smoothed: luma, or any component in 4:4:4.
     pub smoothing: bool,
     pub strong_smoothing: bool,
+    /// Whether the first samples of exactly horizontal and vertical
+    /// predictions may be adapted to the neighbours on the other side.
+    pub edge_filter: bool,
 }
 
 /// Predicts one block into `dst`.
@@ -86,7 +89,7 @@ pub(crate) fn predict(info: &BlockInfo, n: &mut [u16], dst: &mut [u16], stride: 
                 }
             }
         }
-        mode => angular(info, mode, n, dst, stride, edge_filter),
+        mode => angular(info, mode, n, dst, stride, edge_filter && info.edge_filter),
     }
 }
 

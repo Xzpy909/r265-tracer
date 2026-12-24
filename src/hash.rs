@@ -1,9 +1,8 @@
 //! Picture hashes that streams can carry in SEI messages (H.265 D.3.19).
 
-use crate::bits::BitReader;
 use crate::error::Result;
 use crate::picture::Picture;
-use crate::Plane;
+use crate::{sei, Plane};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hash {
@@ -15,34 +14,9 @@ enum Hash {
 /// Hashes of the planes of a picture.
 pub(crate) struct PictureHash([Hash; 3]);
 
-/// Finds an SEI message in the unescaped payload of an SEI NAL unit and
-/// returns a reader at its start.
-pub(crate) fn find_sei(data: &[u8], wanted: usize) -> Result<Option<BitReader<'_>>> {
-    let mut r = BitReader::new(data);
-    // Messages follow each other up to the trailing bits, which take a byte.
-    while r.bytes_left() > 1 {
-        let mut number = || -> Result<usize> {
-            let mut value = 0;
-            loop {
-                let byte = r.bits(8)? as usize;
-                value += byte;
-                if byte != 255 {
-                    return Ok(value);
-                }
-            }
-        };
-        let (kind, size) = (number()?, number()?);
-        if kind == wanted {
-            return Ok(Some(r));
-        }
-        r.skip(size * 8)?;
-    }
-    Ok(None)
-}
-
 /// Looks for a hash in the unescaped payload of an SEI NAL unit.
 pub(crate) fn parse_sei(data: &[u8], planes: usize) -> Result<Option<PictureHash>> {
-    let Some(mut r) = find_sei(data, 132)? else { return Ok(None) };
+    let Some(mut r) = sei::find(data, 132)? else { return Ok(None) };
     let method = r.bits(8)?;
     let mut hashes = [Hash::Checksum(0); 3];
     for hash in &mut hashes[..planes] {
