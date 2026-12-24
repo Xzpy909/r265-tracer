@@ -25,6 +25,7 @@ FIRST_EXTENDED = 100_000
 MOTION = "testsrc2=s=192x128:r=25"
 ZOOM = "mandelbrot=s=192x128:r=25:start_scale=0.4:end_scale=0.1"
 
+X265_COMMON = "log-level=none:info=0:hash=1:crf=32:pools=1:frame-threads=1:"
 X265 = {
     "b_frames": (ZOOM, 14, "yuv420p", "bframes=4:b-pyramid=1:ref=4:keyint=50"),
     "low_delay_p": (MOTION, 8, "yuv420p", "bframes=0:ref=3:keyint=50"),
@@ -44,6 +45,17 @@ X265 = {
 }
 
 
+# The same video in several kinds of files, by name and arguments of FFmpeg.
+CLIP = (ZOOM, 24, "yuv420p", "bframes=3:open-gop=1:keyint=8:min-keyint=8:scenecut=0")
+FILES = {
+    "clip.mp4": [],
+    "clip_fragmented.mp4": ["-movflags", "frag_keyframe+empty_moov"],
+    "clip_rotated.mov": [],
+    "clip.mkv": [],
+    "clip_live.mkv": ["-live", "1"],
+}
+
+
 def run(*args):
     return subprocess.run(args, check=True, capture_output=True).stdout
 
@@ -59,9 +71,24 @@ def encode(source, frames, pix_fmt, params):
     return run(
         "ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-frames:v", str(frames),
         "-pix_fmt", pix_fmt, "-c:v", "libx265", "-x265-params",
-        "log-level=none:info=0:hash=1:crf=32:pools=1:frame-threads=1:" + params,
+        X265_COMMON + params,
         "-f", "hevc", "-",
     )  # fmt: skip
+
+
+def write_files():
+    """Writes the clip. A cut one starts at a picture that is no key frame."""
+    clip = DATA / "clip.mp4"
+    source, frames, pix_fmt, params = CLIP
+    start = ["ffmpeg", "-v", "error", "-y"]
+    exact = ["-fflags", "+bitexact", "-map_metadata", "-1"]
+    run(*start, "-f", "lavfi", "-i", source, "-frames:v", str(frames), "-pix_fmt", pix_fmt,
+        "-c:v", "libx265", "-x265-params", X265_COMMON + params, *exact, clip)  # fmt: skip
+    for name, arguments in FILES.items():
+        if name != clip.name:
+            rotate = ["-display_rotation", "270"] if "rotated" in name else []
+            run(*start, *rotate, "-i", clip, "-c", "copy", *arguments, *exact, DATA / name)
+    run(*start, "-ss", "0.5", "-i", clip, "-c", "copy", *exact, DATA / "clip_cut.mp4")
 
 
 def decode_ffmpeg(path):
@@ -85,8 +112,9 @@ def frame_count(path):
 
 def main():
     DATA.mkdir(exist_ok=True)
-    for old in DATA.glob("*.hevc"):
+    for old in [*DATA.glob("*.hevc"), *DATA.glob("clip*")]:
         old.unlink()
+    write_files()
     lines = []
 
     def add(path, check):

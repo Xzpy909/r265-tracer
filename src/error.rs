@@ -13,8 +13,11 @@ pub enum Error {
     Invalid(&'static str),
     /// The stream is (or may be) valid, but uses a feature this decoder lacks.
     Unsupported(&'static str),
-    /// A picture is larger than [`Options::max_pixels`](crate::Options::max_pixels).
+    /// A picture is larger than [`Options::max_pixels`](crate::Options::max_pixels),
+    /// or the index of a file is larger than any real one.
     TooLarge,
+    /// A file could not be read.
+    Io(std::io::ErrorKind),
 }
 
 impl fmt::Display for Error {
@@ -23,7 +26,8 @@ impl fmt::Display for Error {
             Error::Truncated => f.write_str("unexpected end of data"),
             Error::Invalid(what) => write!(f, "invalid data: {what}"),
             Error::Unsupported(what) => write!(f, "unsupported feature: {what}"),
-            Error::TooLarge => f.write_str("picture exceeds the pixel limit"),
+            Error::TooLarge => f.write_str("picture or file index is too large"),
+            Error::Io(kind) => write!(f, "cannot read the file: {kind}"),
         }
     }
 }

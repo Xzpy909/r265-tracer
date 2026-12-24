@@ -1,12 +1,13 @@
-//! Decodes a raw H.265 stream to planar samples.
+//! Decodes H.265 video from a raw stream or an MP4, MOV, MKV or WebM file to
+//! planar samples.
 //!
-//! `cargo run --release --example h265dec -- input.hevc [output.yuv]`
+//! `cargo run --release --example h265dec -- input.mp4 [output.yuv]`
 //!
 //! Samples are written as 8 bits, or as 16 bits little endian if any plane
 //! has more. Without an output file it only checks the stream: it compares
 //! the pictures with the hashes in the stream and reports the speed.
 
-use r265_tracer::{split_annex_b, Decoder, Frame, HashCheck, Options};
+use r265_tracer::{split_annex_b, Decoder, Frame, HashCheck, Options, Video};
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -22,25 +23,25 @@ struct Summary {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
-    let input = args.next().ok_or("usage: h265dec <input.hevc> [output.yuv]")?;
+    let input = args.next().ok_or("usage: h265dec <input> [output.yuv]")?;
     let mut output = args.next().map(File::create).transpose()?.map(BufWriter::new);
-    let stream = std::fs::read(input)?;
 
     let mut options = Options::default();
     options.verify_hashes = output.is_none();
-    let mut decoder = Decoder::new(options);
     let mut summary = Summary::default();
     let mut errors = 0;
     let start = Instant::now();
-    for nal in split_annex_b(&stream) {
-        if let Err(error) = decoder.push_nal(nal) {
-            eprintln!("{error}");
-            errors += 1;
+    match Video::open(File::open(&input)?, options.clone()) {
+        Ok(mut video) => {
+            while let Some(frame) = video.next_frame()? {
+                take(&frame, &mut summary, &mut output)?;
+            }
         }
-        drain(&mut decoder, &mut summary, &mut output)?;
+        Err(r265_tracer::Error::Unsupported("file format")) => {
+            errors = decode_raw(&std::fs::read(input)?, options, &mut summary, &mut output)?;
+        }
+        Err(error) => return Err(error.into()),
     }
-    decoder.flush();
-    drain(&mut decoder, &mut summary, &mut output)?;
     if let Some(mut output) = output {
         output.flush()?;
     }
@@ -53,21 +54,44 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn drain(
-    decoder: &mut Decoder,
+/// Returns the number of errors.
+fn decode_raw(
+    stream: &[u8],
+    options: Options,
+    summary: &mut Summary,
+    output: &mut Option<BufWriter<File>>,
+) -> std::io::Result<u32> {
+    let mut decoder = Decoder::new(options);
+    let mut errors = 0;
+    for nal in split_annex_b(stream) {
+        if let Err(error) = decoder.push_nal(nal) {
+            eprintln!("{error}");
+            errors += 1;
+        }
+        while let Some(frame) = decoder.next_frame() {
+            take(&frame, summary, output)?;
+        }
+    }
+    decoder.flush();
+    while let Some(frame) = decoder.next_frame() {
+        take(&frame, summary, output)?;
+    }
+    Ok(errors)
+}
+
+fn take(
+    frame: &Frame,
     summary: &mut Summary,
     output: &mut Option<BufWriter<File>>,
 ) -> std::io::Result<()> {
-    while let Some(frame) = decoder.next_frame() {
-        summary.frames += 1;
-        summary.damaged += frame.damaged as u32;
-        summary.matching += (frame.hash == HashCheck::Match) as u32;
-        summary.different += (frame.hash == HashCheck::Mismatch) as u32;
-        if let Some(output) = output {
-            write(&frame, output)?;
-        }
+    summary.frames += 1;
+    summary.damaged += frame.damaged as u32;
+    summary.matching += (frame.hash == HashCheck::Match) as u32;
+    summary.different += (frame.hash == HashCheck::Mismatch) as u32;
+    match output {
+        Some(output) => write(frame, output),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn write(frame: &Frame, output: &mut impl Write) -> std::io::Result<()> {

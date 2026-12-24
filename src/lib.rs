@@ -19,10 +19,11 @@
 //! ```
 //!
 //! The decoder takes NAL units in decoding order and returns pictures in
-//! output order. It knows nothing about container formats.
+//! output order. [`Video`] reads files: MP4, MOV, MKV and WebM.
 
 mod bits;
 mod cabac;
+mod container;
 mod ctu;
 mod deblock;
 mod decoder;
@@ -30,20 +31,26 @@ mod error;
 mod hash;
 mod inter;
 mod intra;
+mod mkv;
 mod motion;
+mod mp4;
 mod params;
 mod picture;
 mod residual;
 mod sao;
 mod sei;
 mod slice;
+mod source;
 #[cfg(test)]
 mod stress;
 mod transform;
+mod video;
 
 pub use bits::{split_annex_b, starts_key_frame};
+pub use container::{Container, Packet};
 pub use decoder::Decoder;
 pub use error::{Error, Result};
+pub use video::Video;
 
 /// Settings for a [`Decoder`].
 #[derive(Debug, Clone, PartialEq, Eq)]

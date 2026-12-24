@@ -1,0 +1,219 @@
+//! What the container formats have in common.
+
+use crate::error::{Error, Result};
+use crate::source::Source;
+use crate::{mkv, mp4};
+use std::io::{Read, Seek};
+
+/// Decoder configuration of a track (hvcC, ISO/IEC 14496-15).
+pub(crate) struct Config {
+    pub parameter_sets: Vec<Vec<u8>>,
+    /// Bytes of the length in front of each NAL unit.
+    length_size: usize,
+}
+
+impl Config {
+    pub fn parse(data: &[u8]) -> Result<Config> {
+        let (&[flags, arrays], mut rest) = data
+            .get(21..23)
+            .and_then(|b| Some((<&[u8; 2]>::try_from(b).ok()?, &data[23..])))
+            .ok_or(Error::Truncated)?;
+        let mut take = |n: usize| -> Result<&[u8]> {
+            let head = rest.get(..n).ok_or(Error::Truncated)?;
+            rest = &rest[n..];
+            Ok(head)
+        };
+        let number = |b: &[u8]| b.iter().fold(0, |v, &b| v << 8 | b as usize);
+        let mut parameter_sets = Vec::new();
+        for _ in 0..arrays {
+            let count = number(&take(3)?[1..]);
+            for _ in 0..count {
+                let size = number(take(2)?);
+                parameter_sets.push(take(size)?.to_vec());
+            }
+        }
+        Ok(Config { parameter_sets, length_size: (flags & 3) as usize + 1 })
+    }
+}
+
+/// Part of a track that is to be shown, in nanoseconds of the presentation.
+#[derive(Clone, Copy)]
+pub(crate) struct Edit {
+    pub start: i64,
+    pub end: Option<i64>,
+}
+
+/// Properties of the video track in a file.
+pub(crate) struct Track {
+    pub config: Config,
+    pub width: u32,
+    pub height: u32,
+    pub rotation: u16,
+    pub duration: Option<i64>,
+    pub edit: Option<Edit>,
+}
+
+/// One coded picture from a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Packet {
+    /// NAL units, each one behind its length.
+    data: Vec<u8>,
+    length_size: usize,
+    /// When to show the picture, in nanoseconds.
+    pub timestamp: i64,
+    /// Whether the file marks the picture as a key frame.
+    pub key: bool,
+}
+
+impl Packet {
+    pub(crate) fn new(data: Vec<u8>, timestamp: i64, key: bool) -> Packet {
+        Packet { data, length_size: 4, timestamp, key }
+    }
+
+    /// The NAL units, as [`Decoder::push_nal`](crate::Decoder::push_nal) takes
+    /// them. If the packet is damaged, the last one may be incomplete.
+    pub fn nals(&self) -> impl Iterator<Item = &[u8]> {
+        let mut rest = &self.data[..];
+        std::iter::from_fn(move || loop {
+            let length = rest.get(..self.length_size)?;
+            let length = length.iter().fold(0, |v, &b| v << 8 | b as usize);
+            rest = &rest[self.length_size..];
+            let nal = &rest[..length.min(rest.len())];
+            rest = &rest[nal.len()..];
+            if !nal.is_empty() {
+                return Some(nal);
+            }
+        })
+    }
+}
+
+enum Format {
+    Mp4(mp4::Mp4),
+    Mkv(mkv::Mkv),
+}
+
+/// Reads the H.265 track of an MP4, MOV, MKV or WebM file without decoding it.
+///
+/// [`Video`](crate::Video) combines this with a decoder. If a file has several
+/// H.265 tracks, the first one that is enabled counts.
+pub struct Container<R> {
+    src: Source<R>,
+    format: Format,
+    track: Track,
+    /// Packet that has been read in advance.
+    pending: Option<Packet>,
+}
+
+impl<R: Read + Seek> Container<R> {
+    /// Opens a file. The format is recognized by its contents.
+    pub fn open(reader: R) -> Result<Container<R>> {
+        let mut src = Source::new(reader)?;
+        let start = src.array()?;
+        src.seek(0)?;
+        let (format, track) = if mkv::detect(&start) {
+            let (mkv, track) = mkv::open(&mut src)?;
+            (Format::Mkv(mkv), track)
+        } else if mp4::detect(&start) {
+            let (mp4, track) = mp4::open(&mut src)?;
+            (Format::Mp4(mp4), track)
+        } else {
+            return Err(Error::Unsupported("file format"));
+        };
+        Ok(Container { src, format, track, pending: None })
+    }
+
+    /// Width of the picture as the file states it, in pixels before rotation.
+    pub fn width(&self) -> u32 {
+        self.track.width
+    }
+
+    /// Height of the picture as the file states it, in pixels before rotation.
+    pub fn height(&self) -> u32 {
+        self.track.height
+    }
+
+    /// Clockwise rotation that a player should apply: 0, 90, 180 or 270 degrees.
+    pub fn rotation(&self) -> u16 {
+        self.track.rotation
+    }
+
+    /// Length of the video in nanoseconds, if known.
+    pub fn duration(&self) -> Option<i64> {
+        self.track.duration
+    }
+
+    /// Parameter sets, which a decoder needs before the first packet and
+    /// again after a jump.
+    pub fn parameter_sets(&self) -> impl Iterator<Item = &[u8]> {
+        self.track.config.parameter_sets.iter().map(|set| &set[..])
+    }
+
+    /// Whether a picture belongs to the part of the track that is to be shown.
+    /// Pictures of trimmed videos may be there only because others refer to
+    /// them.
+    pub fn is_shown(&self, timestamp: i64) -> bool {
+        self.track.edit.map_or(true, |edit| {
+            timestamp >= edit.start && edit.end.map_or(true, |end| timestamp < end)
+        })
+    }
+
+    /// Returns the next packet in decoding order, or `None` at the end.
+    ///
+    /// After an error other than [`Error::Io`], the next call goes on behind
+    /// the damaged part.
+    pub fn next_packet(&mut self) -> Result<Option<Packet>> {
+        if let Some(packet) = self.pending.take() {
+            return Ok(Some(packet));
+        }
+        let packet = match &mut self.format {
+            Format::Mp4(mp4) => mp4.next_packet(&mut self.src)?,
+            Format::Mkv(mkv) => mkv.next_packet(&mut self.src)?,
+        };
+        let length_size = self.track.config.length_size;
+        Ok(packet.map(|packet| Packet { length_size, ..packet }))
+    }
+
+    /// Goes to the last key frame at or before `time` in nanoseconds, or to
+    /// the first one if there is none. The next packet is that key frame.
+    ///
+    /// The decoder needs a [`reset`](crate::Decoder::reset) then.
+    pub fn seek(&mut self, time: i64) -> Result<()> {
+        let mut key_time = self.seek_near(time)?;
+        loop {
+            match self.next_packet() {
+                Ok(Some(packet)) if packet.key => {
+                    // The cluster may hold earlier key frames as well.
+                    if key_time.is_some_and(|key_time| packet.timestamp < key_time) {
+                        continue;
+                    }
+                    if key_time.is_some() && packet.timestamp > time {
+                        // The index is inexact, so any key frame will do.
+                        self.seek_near(time)?;
+                        key_time = None;
+                        continue;
+                    }
+                    self.pending = Some(packet);
+                    return Ok(());
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(()),
+                Err(error @ Error::Io(_)) => return Err(error),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Goes to a position from which on the key frame for `time` follows.
+    /// Returns the time of the key frame if others may precede it.
+    fn seek_near(&mut self, time: i64) -> Result<Option<i64>> {
+        self.pending = None;
+        match &mut self.format {
+            Format::Mp4(mp4) => {
+                mp4.seek(time);
+                Ok(None)
+            }
+            Format::Mkv(mkv) => mkv.seek(&mut self.src, time),
+        }
+    }
+}
