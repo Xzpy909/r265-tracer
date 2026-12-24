@@ -33,7 +33,7 @@ To try it on a raw stream:
 | Beyond that | 12 bits, 4:0:0, 4:2:2 and 4:4:4 work as long as a stream uses none of the additional coding tools of the range extensions |
 | Start | at any key frame (IDR, BLA or CRA) |
 
-Not supported yet: MP4 and MKV files, the range extension coding tools, and
+Not supported yet: MP4 and MKV files, the range extension coding tools,
 streams without key frames, and screen content coding. Of scalable and
 multiview streams only the base layer is decoded.
 
