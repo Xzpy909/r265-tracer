@@ -1,0 +1,20 @@
+[package]
+name = "r265-tracer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "H.265 (HEVC) video decoder in pure Rust with no dependencies"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Xzpy909/r265-tracer"
+readme = "README.md"
+categories = ["multimedia::video"]
+keywords = ["h265", "hevc", "video", "decoder"]
+
+[dependencies]
+
+[profile.release]
+debug = 1
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

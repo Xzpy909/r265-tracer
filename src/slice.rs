@@ -1,0 +1,375 @@
+//! Slice segment headers (H.265 7.3.6).
+
+use crate::bits::BitReader;
+use crate::error::{Error, Result};
+use crate::params::{parse_ref_pic_set, LongTermCandidate, Pps, RefPicSet, Sps};
+
+/// Largest number of entries in a reference picture list.
+pub(crate) const MAX_REFS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SliceType {
+    B,
+    P,
+    I,
+}
+
+/// A long-term reference picture as signalled in a slice header.
+#[derive(Clone, Copy)]
+pub(crate) struct LongTermRef {
+    pub poc_lsb: u32,
+    pub used: bool,
+    /// Whether the upper bits of the POC are signalled, by `msb_cycle`.
+    pub msb_present: bool,
+    /// DeltaPocMsbCycleLt
+    pub msb_cycle: u32,
+}
+
+/// Weights of explicit weighted prediction (7.4.7.3).
+#[derive(Clone)]
+pub(crate) struct Weights {
+    /// log2 of the denominator for luma and for chroma.
+    pub denominator: [u32; 2],
+    /// Weight and offset by list, reference index and component.
+    pub entries: [[[(i32, i32); 3]; MAX_REFS]; 2],
+}
+
+/// What a slice needs to know about its reference pictures besides samples.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RefInfo {
+    pub poc: i32,
+    pub long_term: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct SliceHeader {
+    /// Address in raster scan of the first CTB of the slice segment.
+    pub segment_addr: usize,
+    pub dependent: bool,
+    /// Address of the first CTB of the slice, which identifies the slice.
+    pub slice_addr: usize,
+    pub slice_type: SliceType,
+    pub no_output_of_prior_pics: bool,
+    pub pic_output: bool,
+    pub poc_lsb: u32,
+    pub short_term_refs: RefPicSet,
+    pub long_term_refs: Vec<LongTermRef>,
+    pub temporal_mvp: bool,
+    /// Number of entries in the two reference picture lists, 0 if unused.
+    pub num_refs: [usize; 2],
+    /// Explicit order of the entries.
+    pub list_entries: [Option<Vec<u8>>; 2],
+    pub mvd_l1_zero: bool,
+    pub cabac_init: bool,
+    pub collocated_list: usize,
+    pub collocated_ref: usize,
+    pub weights: Option<Box<Weights>>,
+    pub max_merge_candidates: usize,
+    /// The reference picture lists, filled in by the decoder.
+    pub refs: [[RefInfo; MAX_REFS]; 2],
+    /// No reference picture follows the current one in output order.
+    pub no_backward_refs: bool,
+    pub qp: i32,
+    pub cb_qp_offset: i32,
+    pub cr_qp_offset: i32,
+    pub sao_luma: bool,
+    pub sao_chroma: bool,
+    pub deblocking_disabled: bool,
+    pub beta_offset: i32,
+    pub tc_offset: i32,
+    pub loop_filter_across_slices: bool,
+    /// Where the slice data starts, as an offset into the unescaped payload.
+    pub data_offset: usize,
+}
+
+/// Reads the leading fields that are needed to find the PPS.
+pub(crate) fn peek_pps_id(nal_type: u8, data: &[u8]) -> Result<(bool, u32)> {
+    let r = &mut BitReader::new(data);
+    let first = r.flag()?;
+    if (16..=23).contains(&nal_type) {
+        r.skip(1)?;
+    }
+    Ok((first, r.ue_max(63, "PPS id")?))
+}
+
+/// Length of a fixed-length code for values below `count`.
+fn index_bits(count: usize) -> u32 {
+    count.next_power_of_two().trailing_zeros()
+}
+
+fn parse_long_term_refs(
+    r: &mut BitReader,
+    sps: &Sps,
+    candidates: &[LongTermCandidate],
+) -> Result<Vec<LongTermRef>> {
+    let from_sps =
+        if candidates.is_empty() { 0 } else { r.ue_max(16, "long-term reference count")? };
+    let explicit = r.ue_max(16, "long-term reference count")?;
+    let mut refs: Vec<LongTermRef> = Vec::new();
+    for i in 0..from_sps + explicit {
+        let LongTermCandidate { poc_lsb, used } = if i < from_sps {
+            let index = r.bits(index_bits(candidates.len()))? as usize;
+            *candidates.get(index).ok_or(Error::Invalid("long-term reference"))?
+        } else {
+            LongTermCandidate { poc_lsb: r.bits(sps.poc_lsb_bits)?, used: r.flag()? }
+        };
+        let msb_present = r.flag()?;
+        let mut cycle = if msb_present { r.ue()? } else { 0 };
+        // Cycles are coded as differences within each of the two groups.
+        if i != 0 && i != from_sps {
+            cycle = cycle.wrapping_add(refs[i as usize - 1].msb_cycle);
+        }
+        refs.push(LongTermRef { poc_lsb, used, msb_present, msb_cycle: cycle });
+    }
+    Ok(refs)
+}
+
+/// pred_weight_table() (7.3.6.3)
+fn parse_weights(r: &mut BitReader, sps: &Sps, num_refs: [usize; 2]) -> Result<Weights> {
+    let has_chroma = sps.chroma.planes() > 1;
+    let luma = r.ue_max(7, "weight denominator")?;
+    let mut chroma = 0;
+    if has_chroma {
+        chroma = luma as i32 + r.se_range(-7, 7, "weight denominator")?;
+        if !(0..=7).contains(&chroma) {
+            return Err(Error::Invalid("weight denominator"));
+        }
+    }
+    let denominator = [luma, chroma as u32];
+    let default = [(1 << luma, 0), (1 << chroma, 0), (1 << chroma, 0)];
+    let mut weights = Weights { denominator, entries: [[default; MAX_REFS]; 2] };
+    for (entries, &n) in weights.entries.iter_mut().zip(&num_refs) {
+        let mut flags = [[false; 2]; MAX_REFS];
+        for f in &mut flags[..n] {
+            f[0] = r.flag()?;
+        }
+        if has_chroma {
+            for f in &mut flags[..n] {
+                f[1] = r.flag()?;
+            }
+        }
+        for (entry, [luma_flag, chroma_flag]) in entries[..n].iter_mut().zip(flags) {
+            if luma_flag {
+                let weight = (1 << luma) + r.se_range(-128, 127, "weight")?;
+                let offset = r.se_range(-128, 127, "weighted prediction offset")?;
+                entry[0] = (weight, offset << (sps.bit_depth_luma - 8));
+            }
+            if chroma_flag {
+                for e in &mut entry[1..] {
+                    let weight = (1 << chroma) + r.se_range(-128, 127, "weight")?;
+                    let delta = r.se_range(-512, 511, "weighted prediction offset")?;
+                    let offset = (128 + delta - ((128 * weight) >> chroma)).clamp(-128, 127);
+                    *e = (weight, offset << (sps.bit_depth_chroma - 8));
+                }
+            }
+        }
+    }
+    Ok(weights)
+}
+
+impl SliceHeader {
+    /// Which set of initial context values applies (9.3.2.2).
+    pub fn init_type(&self) -> usize {
+        match (self.slice_type, self.cabac_init) {
+            (SliceType::I, _) => 0,
+            (SliceType::P, false) | (SliceType::B, true) => 1,
+            _ => 2,
+        }
+    }
+
+    /// `previous` is the header of the preceding slice segment of the picture.
+    pub fn parse(
+        nal_type: u8,
+        data: &[u8],
+        sps: &Sps,
+        pps: &Pps,
+        previous: Option<&SliceHeader>,
+    ) -> Result<SliceHeader> {
+        let r = &mut BitReader::new(data);
+        let first = r.flag()?;
+        let no_output_of_prior_pics = (16..=23).contains(&nal_type) && r.flag()?;
+        r.ue()?;
+        let mut dependent = false;
+        let mut segment_addr = 0;
+        if !first {
+            if pps.dependent_slices {
+                dependent = r.flag()?;
+            }
+            let ctbs = sps.width_in_ctbs() * sps.height_in_ctbs();
+            segment_addr = r.bits(index_bits(ctbs))? as usize;
+            if segment_addr == 0 || segment_addr >= ctbs {
+                return Err(Error::Invalid("slice address"));
+            }
+        }
+        let mut header = if dependent {
+            let previous = previous.ok_or(Error::Invalid("dependent slice without a slice"))?;
+            SliceHeader { segment_addr, dependent, ..previous.clone() }
+        } else {
+            Self::parse_independent(r, nal_type, segment_addr, sps, pps)?
+        };
+        if pps.tiles.is_some() || pps.wavefront {
+            // Substreams follow each other without gaps, so sequential
+            // decoding does not need the entry points.
+            let count = r.ue_max(1 << 20, "entry point count")? as usize;
+            if count > 0 {
+                let bits = r.ue_max(31, "entry point size")? as usize + 1;
+                r.skip(count * bits)?;
+            }
+        }
+        if pps.slice_header_extension {
+            let len = r.ue_max(256, "slice header extension")?;
+            r.skip(len as usize * 8)?;
+        }
+        header.no_output_of_prior_pics = no_output_of_prior_pics;
+        header.data_offset = r.byte_alignment()?;
+        Ok(header)
+    }
+
+    fn parse_independent(
+        r: &mut BitReader,
+        nal_type: u8,
+        segment_addr: usize,
+        sps: &Sps,
+        pps: &Pps,
+    ) -> Result<SliceHeader> {
+        r.skip(pps.extra_slice_header_bits as usize)?;
+        let slice_type =
+            [SliceType::B, SliceType::P, SliceType::I][r.ue_max(2, "slice type")? as usize];
+        let pic_output = !pps.output_flag_present || r.flag()?;
+        let mut poc_lsb = 0;
+        let mut short_term_refs = RefPicSet::default();
+        let mut long_term_refs = Vec::new();
+        let mut temporal_mvp = false;
+        let idr = nal_type == 19 || nal_type == 20;
+        if !idr {
+            poc_lsb = r.bits(sps.poc_lsb_bits)?;
+            let sets = &sps.short_term_ref_sets;
+            if !r.flag()? {
+                short_term_refs = parse_ref_pic_set(r, sets.len() as u32, sets, true)?;
+            } else {
+                let index = r.bits(index_bits(sets.len()))? as usize;
+                short_term_refs =
+                    sets.get(index).ok_or(Error::Invalid("reference picture set"))?.clone();
+            }
+            if let Some(candidates) = &sps.long_term_refs {
+                long_term_refs = parse_long_term_refs(r, sps, candidates)?;
+            }
+            temporal_mvp = sps.temporal_mvp && r.flag()?;
+        }
+        let has_chroma = sps.chroma.planes() > 1;
+        let mut sao_luma = false;
+        let mut sao_chroma = false;
+        if sps.sao {
+            sao_luma = r.flag()?;
+            sao_chroma = has_chroma && r.flag()?;
+        }
+        let mut num_refs = [0; 2];
+        let mut list_entries = [None, None];
+        let mut mvd_l1_zero = false;
+        let mut cabac_init = false;
+        let mut collocated_list = 0;
+        let mut collocated_ref = 0;
+        let mut weights = None;
+        let mut max_merge_candidates = 0;
+        if slice_type != SliceType::I {
+            let lists = if slice_type == SliceType::B { 2 } else { 1 };
+            num_refs[..lists].copy_from_slice(&pps.num_ref_idx[..lists]);
+            if r.flag()? {
+                for n in &mut num_refs[..lists] {
+                    *n = r.ue_max(14, "reference picture count")? as usize + 1;
+                }
+            }
+            let total = short_term_refs.before.iter().chain(&short_term_refs.after);
+            let total = total.filter(|p| p.used).count()
+                + long_term_refs.iter().filter(|p: &&LongTermRef| p.used).count();
+            if total == 0 || total > MAX_REFS {
+                return Err(Error::Invalid("number of reference pictures"));
+            }
+            if pps.lists_modification && total > 1 {
+                for (entries, &n) in list_entries.iter_mut().zip(&num_refs[..lists]) {
+                    if r.flag()? {
+                        let mut list = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let entry = r.bits(index_bits(total))? as usize;
+                            if entry >= total {
+                                return Err(Error::Invalid("reference picture list"));
+                            }
+                            list.push(entry as u8);
+                        }
+                        *entries = Some(list);
+                    }
+                }
+            }
+            mvd_l1_zero = lists == 2 && r.flag()?;
+            cabac_init = pps.cabac_init_present && r.flag()?;
+            if temporal_mvp {
+                collocated_list = (lists == 2 && !r.flag()?) as usize;
+                let count = num_refs[collocated_list];
+                if count > 1 {
+                    collocated_ref = r.ue_max(count as u32 - 1, "collocated picture")? as usize;
+                }
+            }
+            let weighted = if lists == 2 { pps.weighted_bipred } else { pps.weighted_pred };
+            if weighted {
+                weights = Some(Box::new(parse_weights(r, sps, num_refs)?));
+            }
+            max_merge_candidates = 5 - r.ue_max(4, "merge candidate count")? as usize;
+        }
+        let qp = pps.init_qp + r.se_range(-128, 128, "slice QP")?;
+        if qp < -6 * (sps.bit_depth_luma as i32 - 8) || qp > 51 {
+            return Err(Error::Invalid("slice QP"));
+        }
+        let mut cb_qp_offset = 0;
+        let mut cr_qp_offset = 0;
+        if pps.slice_chroma_qp_offsets {
+            cb_qp_offset = r.se_range(-12, 12, "chroma QP offset")?;
+            cr_qp_offset = r.se_range(-12, 12, "chroma QP offset")?;
+        }
+        let mut deblocking_disabled = pps.deblocking_disabled;
+        let mut beta_offset = pps.beta_offset;
+        let mut tc_offset = pps.tc_offset;
+        if pps.deblocking_override && r.flag()? {
+            deblocking_disabled = r.flag()?;
+            if !deblocking_disabled {
+                beta_offset = 2 * r.se_range(-6, 6, "deblocking offset")?;
+                tc_offset = 2 * r.se_range(-6, 6, "deblocking offset")?;
+            }
+        }
+        let mut loop_filter_across_slices = pps.loop_filter_across_slices;
+        if loop_filter_across_slices && (sao_luma || sao_chroma || !deblocking_disabled) {
+            loop_filter_across_slices = r.flag()?;
+        }
+        Ok(SliceHeader {
+            segment_addr,
+            dependent: false,
+            slice_addr: segment_addr,
+            slice_type,
+            no_output_of_prior_pics: false,
+            pic_output,
+            poc_lsb,
+            short_term_refs,
+            long_term_refs,
+            temporal_mvp,
+            num_refs,
+            list_entries,
+            mvd_l1_zero,
+            cabac_init,
+            collocated_list,
+            collocated_ref,
+            weights,
+            max_merge_candidates,
+            refs: [[RefInfo::default(); MAX_REFS]; 2],
+            no_backward_refs: false,
+            qp,
+            cb_qp_offset,
+            cr_qp_offset,
+            sao_luma,
+            sao_chroma,
+            deblocking_disabled,
+            beta_offset,
+            tc_offset,
+            loop_filter_across_slices,
+            data_offset: 0,
+        })
+    }
+}

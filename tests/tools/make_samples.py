@@ -1,0 +1,106 @@
+"""Creates the files in tests/data.
+
+Usage: make_samples.py <directory with stress streams>
+
+Needs ffmpeg with libx265 and libde265-dec265. The pictures are synthetic
+(ffmpeg's test sources). Expected results come from other decoders, never from
+r265-tracer: checksums.txt holds the number of frames and the FNV-1a hash of
+all their planes. Streams from x265 are decoded with FFmpeg and also carry an
+MD5 hash of each picture from the encoder.
+
+`stressN` streams come from the generator in src/stress.rs. Only streams on
+which FFmpeg and libde265 agree are taken.
+"""
+
+import pathlib
+import subprocess
+import sys
+
+DATA = pathlib.Path(__file__).resolve().parent.parent / "data"
+MAX_SIZE = 12000
+MAX_STRESS = 32
+MOTION = "testsrc2=s=192x128:r=25"
+ZOOM = "mandelbrot=s=192x128:r=25:start_scale=0.4:end_scale=0.1"
+
+X265 = {
+    "b_frames": (ZOOM, 14, "yuv420p", "bframes=4:b-pyramid=1:ref=4:keyint=50"),
+    "low_delay_p": (MOTION, 8, "yuv420p", "bframes=0:ref=3:keyint=50"),
+    "main10": (ZOOM, 8, "yuv420p10le", "bframes=3:keyint=50"),
+    "weighted": (ZOOM + ",fade=in:0:10", 10, "yuv420p", "weightp=1:weightb=1:bframes=2:keyint=50"),
+    "open_gop": (ZOOM, 24, "yuv420p", "open-gop=1:keyint=8:min-keyint=8:bframes=3:scenecut=0"),
+    "amp_rect": (MOTION, 8, "yuv420p", "rect=1:amp=1:ctu=64:max-merge=5:bframes=3:keyint=50"),
+    "slices": (MOTION, 5, "yuv420p", "slices=3:ctu=16:min-cu-size=8:bframes=0:keyint=50"),
+    "lossless": (MOTION, 3, "yuv420p", "lossless=1:bframes=0:keyint=50"),
+    "yuv444": (ZOOM, 5, "yuv444p", "bframes=2:keyint=50"),
+}
+
+
+def run(*args):
+    return subprocess.run(args, check=True, capture_output=True).stdout
+
+
+def fnv(data):
+    h = 0xCBF29CE484222325
+    for b in data:
+        h = (h ^ b) * 0x100000001B3 & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def encode(source, frames, pix_fmt, params):
+    return run(
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-frames:v", str(frames),
+        "-pix_fmt", pix_fmt, "-c:v", "libx265", "-x265-params",
+        "log-level=none:info=0:hash=1:crf=32:pools=1:frame-threads=1:" + params,
+        "-f", "hevc", "-",
+    )  # fmt: skip
+
+
+def decode_ffmpeg(path):
+    return run("ffmpeg", "-v", "error", "-i", path, "-fps_mode", "passthrough",
+               "-f", "rawvideo", "-")  # fmt: skip
+
+
+def decode_libde265(path):
+    output = pathlib.Path(f"/tmp/{path.stem}.yuv")
+    run("libde265-dec265", "-q", "-o", output, path)
+    data = output.read_bytes()
+    output.unlink()
+    return data
+
+
+def frame_count(path):
+    out = run("ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames",
+              "-of", "csv=p=0", path)  # fmt: skip
+    return int(out.split()[0])
+
+
+def main():
+    DATA.mkdir(exist_ok=True)
+    for old in DATA.glob("*.hevc"):
+        old.unlink()
+    lines = []
+
+    def add(path, check):
+        output = decode_ffmpeg(path)
+        if check and output != decode_libde265(path):
+            return False
+        lines.append(f"{path.stem} {frame_count(path)} {fnv(output):016x}\n")
+        return True
+
+    for name, arguments in X265.items():
+        path = DATA / f"{name}.hevc"
+        path.write_bytes(encode(*arguments))
+        add(path, check=False)
+
+    taken = 0
+    streams = pathlib.Path(sys.argv[1]).glob("stress*.hevc")
+    for path in sorted(streams, key=lambda p: int(p.stem[6:])):
+        if taken == MAX_STRESS:
+            break
+        if path.stat().st_size <= MAX_SIZE and frame_count(path) >= 3 and add(path, check=True):
+            (DATA / path.name).write_bytes(path.read_bytes())
+            taken += 1
+    (DATA / "checksums.txt").write_text("".join(sorted(lines)))
+
+
+main()
