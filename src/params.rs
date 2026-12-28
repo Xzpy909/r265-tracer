@@ -1,6 +1,7 @@
 //! Sequence and picture parameter sets (H.265 7.3.2).
 
 use crate::bits::BitReader;
+use crate::depth::DepthTable;
 use crate::error::{Error, Result};
 use crate::interlayer::Conversions;
 use crate::layers::{LayerInfo, RepFormat, Vps};
@@ -166,6 +167,66 @@ pub(crate) struct LongTermCandidate {
     pub used: bool,
 }
 
+/// Coding tools of 3D-HEVC (I.7.4.3.2.3), for either textures or depth maps.
+/// In a slice header, only those that the slice can really use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewTools {
+    /// Merge candidates from another view and from the disparity
+    /// (iv_di_mc_enabled_flag).
+    pub inter_view_merge: bool,
+    /// Disparities are scaled by the distance of the views.
+    pub scaled_disparity: bool,
+    /// Size of the parts of a block that take motion from another view.
+    pub motion_block_log2: u32,
+    pub residual_prediction: bool,
+    /// Disparity vectors are made more exact with the depth map.
+    pub depth_refinement: bool,
+    pub view_synthesis: bool,
+    /// Blocks can be divided along edges of the depth map (DBBP).
+    pub depth_partitions: bool,
+    /// Depth maps can take over the motion of the texture.
+    pub texture_merge: bool,
+    pub texture_block_log2: u32,
+    pub contours: bool,
+    /// Wedgelets, and blocks with nothing but an offset.
+    pub wedges: bool,
+    /// Coding units follow those of the texture.
+    pub texture_partitions: bool,
+    pub inter_dc_only: bool,
+    pub skip_intra: bool,
+}
+
+impl ViewTools {
+    /// sps_3d_extension(): the tools for textures and for depth maps.
+    fn parse(r: &mut BitReader, ctb_log2: u32) -> Result<[ViewTools; 2]> {
+        let size = |r: &mut BitReader| Ok(r.ue_max(ctb_log2 - 3, "size of motion blocks")? + 3);
+        let texture = ViewTools {
+            inter_view_merge: r.flag()?,
+            scaled_disparity: r.flag()?,
+            motion_block_log2: size(r)?,
+            residual_prediction: r.flag()?,
+            depth_refinement: r.flag()?,
+            view_synthesis: r.flag()?,
+            depth_partitions: r.flag()?,
+            ..ViewTools::default()
+        };
+        let depth = ViewTools {
+            inter_view_merge: r.flag()?,
+            scaled_disparity: r.flag()?,
+            motion_block_log2: ctb_log2,
+            texture_merge: r.flag()?,
+            texture_block_log2: size(r)?,
+            contours: r.flag()?,
+            wedges: r.flag()?,
+            texture_partitions: r.flag()?,
+            inter_dc_only: r.flag()?,
+            skip_intra: r.flag()?,
+            ..ViewTools::default()
+        };
+        Ok([texture, depth])
+    }
+}
+
 /// Coding tools of the range extensions that an SPS turns on (7.4.3.2.2).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SpsTools {
@@ -230,6 +291,8 @@ pub(crate) struct Sps {
     pub strong_intra_smoothing: bool,
     pub vui: Vui,
     pub tools: SpsTools,
+    /// For textures and for depth maps, in 3D-HEVC.
+    pub view_tools: Option<[ViewTools; 2]>,
 }
 
 /// Video usability information: how to show the pictures.
@@ -284,7 +347,7 @@ impl Sps {
             return Err(Error::Invalid("sub-layer count"));
         }
         r.skip(1)?;
-        skip_profile_tier_level(r, true, max_sub_layers)?;
+        parse_profile(r, true, max_sub_layers)?;
         Ok((max_sub_layers, r.ue_max(15, "SPS id")?))
     }
 
@@ -419,6 +482,7 @@ impl Sps {
         let strong_intra_smoothing = r.flag()?;
         let vui = if r.flag()? { parse_vui(r, max_sub_layers)? } else { Vui::default() };
         let mut tools = SpsTools::default();
+        let mut view_tools = None;
         if r.flag()? {
             let range_extension = r.flag()?;
             let other_extensions = r.bits(7)?;
@@ -430,8 +494,14 @@ impl Sps {
             if !higher && other_extensions & 0b001_0000 != 0 {
                 return Err(Error::Unsupported("screen content coding"));
             }
-            if nal_layer != 0 && other_extensions & 0b010_0000 != 0 {
-                return Err(Error::Unsupported("3D-HEVC"));
+            if higher {
+                if other_extensions & 0b100_0000 != 0 {
+                    // How far vectors between views can point up and down.
+                    r.skip(1)?;
+                }
+                if other_extensions & 0b010_0000 != 0 {
+                    view_tools = Some(ViewTools::parse(r, ctb_log2)?);
+                }
             }
         }
         Ok(Sps {
@@ -464,6 +534,7 @@ impl Sps {
             strong_intra_smoothing,
             vui,
             tools,
+            view_tools,
         })
     }
 }
@@ -504,13 +575,21 @@ pub(crate) fn parse_window(
     Ok(window)
 }
 
-/// profile_tier_level(profile_present, max_sub_layers - 1)
-pub(crate) fn skip_profile_tier_level(
+/// profile_tier_level(profile_present, max_sub_layers - 1). Returns true for
+/// the profile of 3D-HEVC, the only one that makes a difference.
+pub(crate) fn parse_profile(
     r: &mut BitReader,
     profile_present: bool,
     max_sub_layers: u32,
-) -> Result<()> {
-    r.skip(if profile_present { 88 } else { 0 } + 8)?;
+) -> Result<bool> {
+    let mut views_with_depth = false;
+    if profile_present {
+        let profile = r.bits(8)? & 31;
+        let compatible = r.bits(32)?;
+        views_with_depth = profile == 8 || compatible >> (31 - 8) & 1 != 0;
+        r.skip(48)?;
+    }
+    r.skip(8)?;
     let mut present = [(false, false); 8];
     let count = max_sub_layers as usize - 1;
     for p in &mut present[..count] {
@@ -522,7 +601,7 @@ pub(crate) fn skip_profile_tier_level(
     for &(profile, level) in &present[..count] {
         r.skip(if profile { 88 } else { 0 } + if level { 8 } else { 0 })?;
     }
-    Ok(())
+    Ok(views_with_depth)
 }
 
 /// st_ref_pic_set() (7.3.7). `sets` are the sets of the SPS that precede `idx`.
@@ -794,6 +873,8 @@ pub(crate) struct Pps {
     pub poc_reset_info: bool,
     /// Lower layers need to be converted before they can be referred to.
     pub conversions: Conversions,
+    /// For each depth layer, in the order of nuh_layer_id.
+    pub depth_tables: Vec<Option<Arc<DepthTable>>>,
     pub slice_header_extension: bool,
     pub tools: PpsTools,
 }
@@ -877,6 +958,7 @@ impl Pps {
             sao_shift: [0; 2],
         };
         let mut layers = PpsLayers::default();
+        let mut depth_tables = Vec::new();
         if r.flag()? {
             let range_extension = r.flag()?;
             let other_extensions = r.bits(7)?;
@@ -886,6 +968,9 @@ impl Pps {
             if other_extensions & 0b100_0000 != 0 {
                 // Without higher layers, it does not matter if this is damaged.
                 layers = PpsLayers::parse(r).unwrap_or_default();
+            }
+            if layer != 0 && other_extensions & 0b010_0000 != 0 {
+                depth_tables = DepthTable::parse(r)?;
             }
             if layer == 0 && other_extensions & 0b001_0000 != 0 {
                 return Err(Error::Unsupported("screen content coding"));
@@ -924,6 +1009,7 @@ impl Pps {
             scaling_layer: layers.scaling_layer,
             poc_reset_info: layers.poc_reset_info,
             conversions: layers.conversions,
+            depth_tables,
             slice_header_extension,
             tools,
         })

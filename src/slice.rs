@@ -2,8 +2,11 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
-use crate::layers::{LayerInfo, Vps};
-use crate::params::{index_bits, parse_ref_pic_set, LongTermCandidate, Pps, RefPicSet, Sps};
+use crate::layers::{DisparityModel, LayerInfo, Vps};
+use crate::params::{
+    index_bits, parse_ref_pic_set, LongTermCandidate, Pps, RefPicSet, Sps, ViewTools,
+};
+use std::sync::Arc;
 
 /// Largest number of entries in a reference picture list.
 pub(crate) const MAX_REFS: usize = 16;
@@ -42,6 +45,27 @@ pub(crate) struct RefInfo {
     pub long_term: bool,
     /// Layer that the picture belongs to.
     pub layer: u8,
+    /// ViewIdx, only in 3D-HEVC streams.
+    pub view: u8,
+}
+
+/// Prediction between views and between textures and depth maps in 3D-HEVC.
+#[derive(Default)]
+pub(crate) struct ViewHeader {
+    /// Those that the slice really uses.
+    pub tools: ViewTools,
+    /// The slice belongs to a depth map.
+    pub depth: bool,
+    /// ViewIdx
+    pub view: u32,
+    /// Blocks have disparity vectors (DisparityDerivationFlag).
+    pub disparity: bool,
+    /// Coding units can compensate for different brightness.
+    pub illumination: bool,
+    /// But not if they use the first merge candidate.
+    pub no_illumination_in_first: bool,
+    /// By ViewIdx of the other view.
+    pub models: Vec<(u32, DisparityModel)>,
 }
 
 /// What the header of a slice in a higher layer depends on.
@@ -108,6 +132,7 @@ pub(crate) struct SliceHeader {
     pub beta_offset: i32,
     pub tc_offset: i32,
     pub loop_filter_across_slices: bool,
+    pub views: Option<Arc<ViewHeader>>,
     /// Where the slice data starts, as an offset into the unescaped payload.
     pub data_offset: usize,
 }
@@ -207,14 +232,11 @@ fn parse_weights(r: &mut BitReader, sps: &Sps, num_refs: [usize; 2]) -> Result<W
 /// Reads which lower layers the picture refers to.
 fn parse_reference_layers(r: &mut BitReader, context: &LayerContext) -> Result<Vec<u8>> {
     let LayerContext { vps, layer, temporal_id } = *context;
-    let all = &layer.references;
+    let all: Vec<_> = vps.list_references(layer).collect();
     if all.is_empty() {
         return Ok(Vec::new());
     }
-    let usable = all.iter().filter(|other| {
-        vps.layers[other.index].sub_layers > temporal_id
-            && (temporal_id == 0 || other.max_sub_layers > temporal_id)
-    });
+    let usable = all.iter().filter(|other| vps.is_usable(other, temporal_id));
     let usable: Vec<u8> = usable.map(|other| other.id).collect();
     if vps.default_references_active {
         return Ok(usable);
@@ -270,6 +292,58 @@ fn parse_poc_reset(
         reset.msb_cycle = Some(r.ue()?);
     }
     Ok(reset)
+}
+
+/// Finds out which 3D tools a slice uses (I.7.4.7.1).
+fn parse_view_tools(
+    r: &mut BitReader,
+    nal_type: u8,
+    slice_type: SliceType,
+    tools: &[ViewTools; 2],
+    context: &LayerContext,
+    reference_layers: &[u8],
+) -> Result<ViewHeader> {
+    let LayerContext { vps, layer, temporal_id } = *context;
+    let depth = layer.depth;
+    let mut tools = tools[depth as usize];
+    let view = layer.view_order;
+    let mut models = Vec::new();
+    if let Some(camera) = vps.cameras.as_ref().and_then(|cameras| cameras.view(view)) {
+        models = camera.models.clone();
+    }
+    // The views whose texture or depth map this layer looks at.
+    let own = [layer.id];
+    let layers = if depth { &own } else { reference_layers };
+    let others = layers.iter().filter_map(|&id| Some(vps.layer(id)?.view_order));
+    let has_models = others.clone().all(|other| models.iter().any(|model| model.0 == other));
+    let mut components = others.map(|other| vps.component(other, !depth));
+    let available = components.all(|component| {
+        let id = component.map(|component| component.id);
+        let mut references = layer.references.iter();
+        references.any(|other| Some(other.id) == id && vps.is_usable(other, temporal_id))
+    });
+    let between_components = if depth {
+        tools.contours || tools.texture_partitions || tools.texture_merge
+    } else {
+        tools.view_synthesis || tools.depth_partitions || tools.depth_refinement
+    };
+    let components = available && between_components && r.flag()?;
+    let has_references = vps.list_references(layer).next().is_some();
+    let key = (16..=23).contains(&nal_type);
+    tools.inter_view_merge &= has_references;
+    tools.scaled_disparity &= view != 0;
+    tools.residual_prediction &= has_references;
+    tools.view_synthesis &= has_references && components && has_models;
+    tools.depth_partitions &= components;
+    tools.depth_refinement &= components && has_models;
+    tools.texture_merge &= components;
+    tools.contours &= components;
+    tools.texture_partitions &= components && slice_type != SliceType::I && !key;
+    let disparity = tools.inter_view_merge
+        || tools.residual_prediction
+        || tools.view_synthesis
+        || tools.depth_partitions;
+    Ok(ViewHeader { tools, depth, view, disparity, models, ..ViewHeader::default() })
 }
 
 impl SliceHeader {
@@ -378,6 +452,13 @@ impl SliceHeader {
         }
         let reference_layers =
             layer.map_or(Ok(Vec::new()), |layer| parse_reference_layers(r, layer))?;
+        let mut views = match (&sps.view_tools, layer) {
+            (Some(tools), Some(context)) => {
+                let layers = &reference_layers;
+                Some(parse_view_tools(r, nal_type, slice_type, tools, context, layers)?)
+            }
+            _ => None,
+        };
         let has_chroma = sps.chroma.planes() > 1;
         let mut sao_luma = false;
         let mut sao_chroma = false;
@@ -436,7 +517,17 @@ impl SliceHeader {
             if weighted {
                 weights = Some(Box::new(parse_weights(r, sps, num_refs)?));
             }
-            max_merge_candidates = 5 - r.ue_max(4, "merge candidate count")? as usize;
+            let mut most = 5;
+            if let (Some(views), Some(context)) = (&mut views, layer) {
+                let mut references = context.vps.list_references(context.layer);
+                if !weighted && !views.depth && references.next().is_some() {
+                    views.illumination = r.flag()?;
+                    views.no_illumination_in_first = views.illumination && r.flag()?;
+                }
+                let ViewTools { inter_view_merge, texture_merge, view_synthesis, .. } = views.tools;
+                most += (inter_view_merge || texture_merge || view_synthesis) as u32;
+            }
+            max_merge_candidates = (most - r.ue_max(most - 1, "merge candidate count")?) as usize;
         }
         let qp = pps.init_qp + r.se_range(-128, 128, "slice QP")?;
         if qp < -6 * (sps.bit_depth_luma as i32 - 8) || qp > 51 {
@@ -462,6 +553,15 @@ impl SliceHeader {
         let mut loop_filter_across_slices = pps.loop_filter_across_slices;
         if loop_filter_across_slices && (sao_luma || sao_chroma || !deblocking_disabled) {
             loop_filter_across_slices = r.flag()?;
+        }
+        if let (Some(views), Some(context)) = (&mut views, layer) {
+            let cameras = context.vps.cameras.as_ref();
+            let camera = cameras.and_then(|cameras| cameras.view(views.view));
+            if camera.is_some_and(|camera| camera.in_slices) {
+                for (_, model) in &mut views.models {
+                    *model = DisparityModel::parse(r)?;
+                }
+            }
         }
         Ok(SliceHeader {
             segment_addr,
@@ -497,6 +597,7 @@ impl SliceHeader {
             beta_offset,
             tc_offset,
             loop_filter_across_slices,
+            views: views.map(Arc::new),
             data_offset: 0,
         })
     }

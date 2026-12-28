@@ -813,7 +813,7 @@ fn write_picture(
     intra_percent: u32,
     stream: &mut Vec<u8>,
 ) -> Option<()> {
-    let mut pic = Picture::new(sps, plan.poc);
+    let mut pic = Picture::new(sps, plan.poc, false);
     let mut carry: Option<Carry> = None;
     let mut ts = 0;
     let mut previous: Option<SliceHeader> = None;
@@ -889,7 +889,7 @@ fn write_picture(
         let seed = rng.next();
         cabac.generator = Some(Box::new(Generator::new(Rng(seed), ctbs, pcm_percent)));
         let mut decoder =
-            SliceDecoder::new(sps, pps, layout, &header, refs, &mut pic, cabac, carry.take())
+            SliceDecoder::new(sps, pps, layout, &header, refs, None, &mut pic, cabac, carry.take())
                 .unwrap();
         let next = decoder.slice_data(&mut |_| Ok(())).ok()?;
         let generator = decoder.cabac.generator.take().unwrap();

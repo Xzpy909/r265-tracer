@@ -6,6 +6,9 @@ use crate::reference::{RefPicture, Samples};
 use crate::simd;
 use crate::slice::SliceHeader;
 use crate::work::RefLists;
+use views::{Illumination, ResidualSource};
+
+pub(crate) mod views;
 
 const LUMA: [[i16; 8]; 4] = [
     [0, 0, 0, 64, 0, 0, 0, 0],
@@ -85,6 +88,8 @@ pub(crate) struct Scratch {
     rows: Vec<i16>,
     /// Prediction from each list with 14 bits, padded to whole groups.
     predictions: [Vec<i16>; 2],
+    /// Only for 3D-HEVC.
+    residual: Option<Box<views::ResidualScratch>>,
 }
 
 impl Scratch {
@@ -94,8 +99,21 @@ impl Scratch {
             sources: Sources { bytes: vec![0; extended], words: vec![0; extended] },
             rows: vec![0; extended],
             predictions: [vec![0; MAX * MAX], vec![0; MAX * MAX]],
+            residual: None,
         }
     }
+}
+
+/// What 3D-HEVC adds to the prediction of a block.
+#[derive(Default)]
+pub(crate) struct Extras<'a> {
+    /// Unit of motion vectors, as a power of two of quarter samples.
+    pub mv_shift: u32,
+    /// By list. If set, both the block and its residual are predicted.
+    residual: [Option<ResidualSource<'a>>; 2],
+    /// Compensation by list and component. If any is set, the weights of the
+    /// slice do not apply.
+    pub illumination: Option<[[Option<Illumination>; 3]; 2]>,
 }
 
 /// Predicts all components of an inter block.
@@ -105,6 +123,7 @@ pub(crate) fn predict(
     header: &SliceHeader,
     block: &Block,
     motion: &Motion,
+    extras: &Extras,
     scratch: &mut Scratch,
 ) {
     let sps = pic.sps.clone();
@@ -114,19 +133,32 @@ pub(crate) fn predict(
         let (x, y) = (block.x / sx, block.y / sy);
         let bit_depth = sps.bit_depth(c);
         let padded = width.next_multiple_of(LANES);
+        // Not for the chroma of small blocks.
+        let large = c == 0 || block.width > 8;
+        let illumination = extras.illumination.as_ref().filter(|_| large);
         for l in 0..2 {
             if !motion.uses(l) {
                 continue;
             }
+            if let Some(source) = &extras.residual[l] {
+                let Scratch { predictions, residual, .. } = scratch;
+                let residual = residual.get_or_insert_with(Default::default);
+                let out = &mut predictions[l][..padded * height];
+                let size = (width, height);
+                views::predict_with_residual(source, c, (x, y), size, padded, large, residual, out);
+                continue;
+            }
             let reference = &*refs[l][motion.ref_idx[l] as usize];
             let (mx, my) = (motion.mv[l].0 as i32, motion.mv[l].1 as i32);
+            let (mx, my) = (mx << extras.mv_shift, my << extras.mv_shift);
             // Vectors count quarter luma samples, so the unit is finer in
             // subsampled planes. The chroma filters are for eighths.
             let (shift_x, shift_y) = (1 + sx as u32, 1 + sy as u32);
             let at = (x as isize + (mx >> shift_x) as isize, y as isize + (my >> shift_y) as isize);
             let fraction = |v: i32, shift: u32| (v & ((1 << shift) - 1)) as usize;
             let (fx, fy) = (fraction(mx, shift_x), fraction(my, shift_y));
-            if (fx, fy) == (0, 0) && header.weights.is_none() && !motion.uses(1 - l) {
+            let plain = header.weights.is_none() && illumination.is_none();
+            if (fx, fy) == (0, 0) && plain && !motion.uses(1 - l) {
                 // Nothing to calculate.
                 let plane = &mut pic.planes[c];
                 let stride = plane.width;
@@ -138,13 +170,20 @@ pub(crate) fn predict(
             let scale = |f: usize, shift: u32| if c == 0 { f } else { f << (3 - shift) };
             let fractions = (scale(fx, shift_x), scale(fy, shift_y));
             let size = (padded, height);
-            let Scratch { sources, rows, predictions } = scratch;
+            let Scratch { sources, rows, predictions, .. } = scratch;
             let out = &mut predictions[l][..padded * height];
             interpolate(reference, c, at, size, fractions, bit_depth, sources, rows, out);
         }
 
         let plane = &mut pic.planes[c];
         let stride = plane.width;
+        if let Some(parameters) = illumination {
+            let out = &mut plane.data[y * stride + x..];
+            let parameters = [parameters[0][c], parameters[1][c]];
+            let size = (width, height);
+            views::compensate(scratch, motion, parameters, bit_depth, size, padded, out, stride);
+            continue;
+        }
         let rows = plane.data[y * stride + x..].chunks_mut(stride).take(height);
         let rows = rows.map(|row| &mut row[..width]);
         let [p0, p1] = &scratch.predictions;

@@ -34,6 +34,7 @@ mod container;
 mod ctu;
 mod deblock;
 mod decoder;
+mod depth;
 mod error;
 mod flv;
 mod hash;
@@ -60,6 +61,7 @@ mod stress;
 mod transform;
 mod ts;
 mod video;
+mod views;
 mod work;
 
 pub use bits::{split_annex_b, starts_key_frame};

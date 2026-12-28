@@ -5,7 +5,7 @@
 
 use crate::motion::{Motion, Mv};
 use crate::params::Sps;
-use crate::picture::Picture;
+use crate::picture::{Partition, Picture};
 use crate::sei::PictureInfo;
 use crate::slice::RefInfo;
 use crate::{Eye, Frame, HashCheck, Hdr, Layer, LayerKind, Plane};
@@ -48,6 +48,13 @@ impl Samples {
         }
     }
 
+    pub fn get(&self, index: usize) -> u16 {
+        match self {
+            Samples::Bytes(bytes) => bytes[index] as u16,
+            Samples::Words(words) => words[index],
+        }
+    }
+
     /// Appends some of the samples to a vector.
     pub fn copy_to(&self, range: Range<usize>, out: &mut Vec<u16>) {
         match self {
@@ -63,6 +70,19 @@ pub(crate) struct Band {
     /// Rows of the planes, without gaps.
     pub planes: [Samples; 3],
     pub motion: Vec<StoredMotion>,
+    /// Only in detailed pictures, for blocks of 8x8 luma samples.
+    pub details: Vec<Detail>,
+}
+
+/// More about a block for other views and components in 3D-HEVC. The motion
+/// comes first in the block, while [`StoredMotion`] is only kept for every
+/// fourth one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Detail {
+    pub motion: StoredMotion,
+    /// Size of the coding unit.
+    pub cu_log2: u8,
+    pub partition: Partition,
 }
 
 /// What is known about a picture once all of it is there.
@@ -86,6 +106,12 @@ pub(crate) struct RefPicture {
     pub poc: i32,
     /// nuh_layer_id
     pub layer: u8,
+    pub temporal_id: u8,
+    /// ViewIdx, only in 3D-HEVC streams.
+    pub view: u8,
+    /// The picture belongs to a 3D-HEVC stream, where others refer to more
+    /// details of it.
+    pub detailed: bool,
     /// Attached by the caller of the decoder.
     pub timestamp: Option<i64>,
     /// Whether decoding can start here.
@@ -116,6 +142,9 @@ impl RefPicture {
             sps: sps.clone(),
             poc,
             layer: 0,
+            temporal_id: 0,
+            view: 0,
+            detailed: false,
             timestamp: None,
             key: false,
             hdr: Hdr::default(),
@@ -154,6 +183,11 @@ impl RefPicture {
             }
             let rows = self.band_rows(0, index).len().div_ceil(16);
             band.motion = vec![StoredMotion::default(); sps.width.div_ceil(16) * rows];
+            if self.detailed {
+                let rows = self.band_rows(0, index).len() / 8;
+                let detail = Detail { cu_log2: sps.ctb_log2 as u8, ..Detail::default() };
+                band.details = vec![detail; sps.width / 8 * rows];
+            }
             self.publish(index, band);
         }
     }
@@ -251,6 +285,24 @@ impl RefPicture {
         &band.motion[row * self.sps.width.div_ceil(16) + (x >> 4)]
     }
 
+    /// More about the block that contains a luma sample. Only for detailed
+    /// pictures.
+    pub fn detail(&self, x: usize, y: usize) -> Detail {
+        let band = self.band(y >> self.band_log2);
+        let row = (y & ((1 << self.band_log2) - 1)) >> 3;
+        let index = row * (self.sps.width / 8) + (x >> 3);
+        // Pictures that stand in for missing ones have none.
+        band.details.get(index).copied().unwrap_or_default()
+    }
+
+    /// Luma sample at a position or, outside of the picture, the nearest one.
+    pub fn nearest_luma(&self, x: isize, y: isize) -> u16 {
+        let x = x.clamp(0, self.sps.width as isize - 1) as usize;
+        let y = y.clamp(0, self.sps.height as isize - 1) as usize;
+        let row = y & ((1 << self.band_log2) - 1);
+        self.band(y >> self.band_log2).planes[0].get(row * self.sps.width + x)
+    }
+
     /// Appends a part of a row of a plane to a vector.
     pub fn copy_row(&self, c: usize, y: usize, columns: Range<usize>, out: &mut Vec<u16>) {
         let log2 = self.band_height_log2(c);
@@ -322,13 +374,29 @@ impl RefPicture {
 pub(crate) fn stored_motion(pic: &Picture, rows: Range<usize>) -> Vec<StoredMotion> {
     let width = pic.stride4 * 4;
     let positions = rows.step_by(16).flat_map(|y| (0..width).step_by(16).map(move |x| (x, y)));
-    let motion = positions.map(|(x, y)| {
-        let motion: &Motion = &pic.motion[pic.unit(x, y)];
-        let list = |l: usize| {
-            let reference = || pic.slice_at(x, y).refs[l][motion.ref_idx[l] as usize];
-            motion.uses(l).then(|| (motion.mv[l], reference()))
-        };
-        StoredMotion { lists: [list(0), list(1)] }
+    positions.map(|(x, y)| motion_at(pic, x, y)).collect()
+}
+
+fn motion_at(pic: &Picture, x: usize, y: usize) -> StoredMotion {
+    let motion: &Motion = &pic.motion[pic.unit(x, y)];
+    let list = |l: usize| {
+        let reference = || pic.slice_at(x, y).refs[l][motion.ref_idx[l] as usize];
+        motion.uses(l).then(|| (motion.mv[l], reference()))
+    };
+    StoredMotion { lists: [list(0), list(1)] }
+}
+
+/// Details of the rows of 8x8 blocks that start in the given luma rows.
+pub(crate) fn details(pic: &Picture, partitions: &[Partition], rows: Range<usize>) -> Vec<Detail> {
+    let width = pic.stride4 * 4;
+    let positions = rows.step_by(8).flat_map(|y| (0..width).step_by(8).map(move |x| (x, y)));
+    let detail = positions.map(|(x, y)| {
+        let unit = pic.unit(x, y);
+        Detail {
+            motion: motion_at(pic, x, y),
+            cu_log2: (pic.ctb_log2 - pic.cu_depth[unit] as u32) as u8,
+            partition: partitions[unit],
+        }
     });
-    motion.collect()
+    detail.collect()
 }

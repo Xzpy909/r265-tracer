@@ -3,7 +3,7 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
-use crate::params::{index_bits, parse_window, skip_hrd, skip_profile_tier_level, HrdFlags};
+use crate::params::{index_bits, parse_profile, parse_window, skip_hrd, HrdFlags};
 use crate::ChromaFormat;
 
 /// Largest nuh_layer_id of a layer, plus one. 63 is reserved.
@@ -58,11 +58,113 @@ pub(crate) struct Vps {
     pub default_references_active: bool,
     pub one_active_reference: bool,
     pub poc_lsb_aligned: bool,
+    /// A 3D-HEVC stream, where layers look at how the units of others were
+    /// coded.
+    pub detailed: bool,
+    /// Only in 3D-HEVC streams.
+    pub cameras: Option<Cameras>,
+}
+
+/// How far apart things are in two views, depending on their depth
+/// (I.7.4.3.1.7): the scale and offset for the depth in the other view, and
+/// the same for the opposite direction plus these.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DisparityModel(pub [i32; 4]);
+
+impl DisparityModel {
+    pub fn parse(r: &mut BitReader) -> Result<DisparityModel> {
+        let mut value = || r.se_range(-(1 << 24), 1 << 24, "disparity model");
+        Ok(DisparityModel([value()?, value()?, value()?, value()?]))
+    }
+
+    /// Horizontal vector in quarter samples to the place in the other view
+    /// (DepthToDisparityB).
+    pub fn disparity(&self, depth: i32, bit_depth: u32, precision: u32) -> i16 {
+        let [scale, offset, ..] = self.0.map(i64::from);
+        let shift = bit_depth - 1 + precision;
+        let sum = scale * depth as i64 + (offset << bit_depth) + (1 << shift >> 1);
+        (sum >> shift) as i16
+    }
+}
+
+/// What converts the depth in one view into the distance to another.
+#[derive(Clone, Debug)]
+pub(crate) struct ViewCamera {
+    /// ViewOrderIdx
+    pub view: u32,
+    /// Slice headers contain the models for the same views instead.
+    pub in_slices: bool,
+    /// By ViewOrderIdx of the other view.
+    pub models: Vec<(u32, DisparityModel)>,
+}
+
+/// vps_3d_extension()
+#[derive(Clone, Debug)]
+pub(crate) struct Cameras {
+    pub precision: u32,
+    pub views: Vec<ViewCamera>,
+}
+
+impl Cameras {
+    fn parse(r: &mut BitReader, layers: &[LayerInfo]) -> Result<Cameras> {
+        let precision = r.ue_max(5, "disparity precision")?;
+        let mut order: Vec<u32> = Vec::new();
+        for layer in layers {
+            if !order.contains(&layer.view_order) {
+                order.push(layer.view_order);
+            }
+        }
+        let mut views = Vec::new();
+        for &view in order.iter().skip(1) {
+            let count = r.bits(6)?;
+            let in_slices = count > 0 && r.flag()?;
+            let mut models = Vec::new();
+            for _ in 0..count {
+                let other = r.ue()?;
+                let model =
+                    if in_slices { DisparityModel([0; 4]) } else { DisparityModel::parse(r)? };
+                models.push((other, model));
+            }
+            views.push(ViewCamera { view, in_slices, models });
+        }
+        Ok(Cameras { precision, views })
+    }
+
+    pub fn view(&self, view: u32) -> Option<&ViewCamera> {
+        self.views.iter().find(|camera| camera.view == view)
+    }
 }
 
 impl Vps {
+    /// Whether the stream has depth maps, as in 3D-HEVC.
     pub fn layer(&self, id: u8) -> Option<&LayerInfo> {
         self.layers.iter().find(|layer| layer.id == id)
+    }
+
+    /// The layer with the texture or the depth map of a view
+    /// (ViewCompLayerId).
+    pub fn component(&self, view: u32, depth: bool) -> Option<&LayerInfo> {
+        self.layers.iter().rfind(|layer| {
+            layer.depth == depth
+                && layer.view_order == view
+                && layer.dependency == 0
+                && layer.auxiliary == 0
+        })
+    }
+
+    /// Layers whose pictures can be in the reference picture lists of a layer:
+    /// textures do not refer to depth maps that way.
+    pub fn list_references<'a>(
+        &'a self,
+        layer: &'a LayerInfo,
+    ) -> impl Iterator<Item = &'a DirectReference> + 'a {
+        layer.references.iter().filter(|other| self.layers[other.index].depth == layer.depth)
+    }
+
+    /// Whether pictures of a sub-layer can use one of the direct references.
+    pub fn is_usable(&self, other: &DirectReference, temporal_id: u32) -> bool {
+        self.layers[other.index].sub_layers > temporal_id
+            && (temporal_id == 0 || other.max_sub_layers > temporal_id)
     }
 
     /// Layers that are predicted from this one, directly or not, and itself.
@@ -94,7 +196,7 @@ impl Vps {
             return Err(Error::Invalid("sub-layer count"));
         }
         r.skip(17)?;
-        skip_profile_tier_level(r, true, max_sub_layers)?;
+        parse_profile(r, true, max_sub_layers)?;
         let all_sub_layers = r.flag()?;
         for _ in 0..if all_sub_layers { max_sub_layers } else { 1 } {
             for _ in 0..3 {
@@ -141,7 +243,7 @@ impl Vps {
         mut sets: Vec<u64>,
     ) -> Result<Vps> {
         if base_internal {
-            skip_profile_tier_level(r, false, max_sub_layers)?;
+            parse_profile(r, false, max_sub_layers)?;
         }
         let mut layers = parse_dimensions(r, count)?;
         for i in 1..count {
@@ -180,11 +282,12 @@ impl Vps {
         }
         let default_references_active = r.flag()?;
         let profiles = r.ue_max(63, "profile count")? as usize + 1;
+        let mut detailed = layers.iter().any(|layer| layer.depth);
         for _ in if base_internal { 2 } else { 1 }..profiles {
             let present = r.flag()?;
-            skip_profile_tier_level(r, present, max_sub_layers)?;
+            detailed |= parse_profile(r, present, max_sub_layers)?;
         }
-        skip_output_sets(r, &layers, &needs, &sets, first_added, profiles)?;
+        let outputs = skip_output_sets(r, &layers, &needs, &sets, first_added, profiles)?;
 
         let formats = r.ue_max(255, "picture format count")? as usize + 1;
         let mut rep_formats = Vec::new();
@@ -210,15 +313,129 @@ impl Vps {
         }
         // What follows are sizes of the picture buffer, the kinds of
         // prediction between layers, and usability information. A decoder can
-        // do without them.
+        // do without them, but the part for 3D-HEVC comes after all that.
+        let cameras = parse_cameras(r, base_internal, &layers, &sets, &outputs).unwrap_or(None);
         Ok(Vps {
             layers,
             rep_formats,
             default_references_active,
             one_active_reference,
             poc_lsb_aligned,
+            detailed,
+            cameras,
         })
     }
+}
+
+/// Goes on to vps_3d_extension() and reads it, if it exists.
+fn parse_cameras(
+    r: &mut BitReader,
+    base_internal: bool,
+    layers: &[LayerInfo],
+    sets: &[u64],
+    outputs: &[OutputSet],
+) -> Result<Option<Cameras>> {
+    // dpb_size()
+    for output in outputs {
+        let explicit = r.flag()?;
+        for sub_layer in 0..sub_layers(layers, output.layers) {
+            if sub_layer == 0 || explicit && r.flag()? {
+                for (i, layer) in layers.iter().enumerate() {
+                    let member = output.layers >> layer.id & 1 != 0;
+                    if member && output.necessary >> i & 1 != 0 && (base_internal || i > 0) {
+                        r.ue()?;
+                    }
+                }
+                r.ue()?;
+                r.ue()?;
+            }
+        }
+    }
+    let length = r.ue()?.saturating_add(2).min(32);
+    if r.flag()? {
+        r.skip(length as usize)?;
+    } else {
+        let start = !base_internal as usize;
+        for layer in layers.iter().skip(start + 1) {
+            let count = layer.references.iter().filter(|other| other.index >= start).count();
+            r.skip(count * length as usize)?;
+        }
+    }
+    let data = r.ue_max(4096, "VPS extension data")?;
+    r.skip(data as usize * 8)?;
+    if r.flag()? {
+        r.align();
+        skip_vui(r, base_internal, layers, sets)?;
+    }
+    if !r.flag()? || !r.flag()? {
+        return Ok(None);
+    }
+    r.align();
+    Cameras::parse(r, layers).map(Some)
+}
+
+/// Largest number of sub-layers in a layer set.
+fn sub_layers(layers: &[LayerInfo], set: u64) -> u32 {
+    let members = layers.iter().filter(|layer| set >> layer.id & 1 != 0);
+    members.map(|layer| layer.sub_layers).max().unwrap_or(1)
+}
+
+/// vps_vui()
+fn skip_vui(
+    r: &mut BitReader,
+    base_internal: bool,
+    layers: &[LayerInfo],
+    sets: &[u64],
+) -> Result<()> {
+    let start = !base_internal as usize;
+    let types_aligned = r.flag()?;
+    if types_aligned || r.flag()? {
+        r.skip(1)?;
+    }
+    let (bit_rate, picture_rate) = (r.flag()?, r.flag()?);
+    for &set in sets.iter().skip(start).filter(|_| bit_rate || picture_rate) {
+        for _ in 0..sub_layers(layers, set) {
+            let bit_rate = bit_rate && r.flag()?;
+            let picture_rate = picture_rate && r.flag()?;
+            r.skip(if bit_rate { 32 } else { 0 } + if picture_rate { 18 } else { 0 })?;
+        }
+    }
+    // Colours.
+    let explicit = r.flag()?;
+    let last = if explicit { r.bits(4)? as usize } else { layers.len() - 1 };
+    r.skip((last + 1) * 28)?;
+    if explicit && last > 0 {
+        r.skip((layers.len() - start) * 4)?;
+    }
+    if !r.flag()? {
+        let mut tiles = vec![false; layers.len()];
+        for tiles in &mut tiles[start..] {
+            *tiles = r.flag()?;
+            if *tiles {
+                r.skip(1)?;
+            }
+        }
+        for (i, layer) in layers.iter().enumerate().skip(start + 1) {
+            let count = layer.references.iter().filter(|other| tiles[i] && tiles[other.index]);
+            r.skip(count.count())?;
+        }
+    }
+    if !r.flag()? {
+        r.skip(layers.len() - start)?;
+    }
+    r.skip(2)?;
+    if r.flag()? {
+        let references = layers.iter().flat_map(|layer| &layer.references);
+        for _ in references.filter(|other| base_internal || other.index > 0) {
+            if r.ue()? > 0 && r.flag()? {
+                r.ue()?;
+            }
+        }
+    }
+    if r.flag()? {
+        return Err(Error::Unsupported("buffer sizes for parts of a stream"));
+    }
+    r.skip(layers[1..].iter().filter(|layer| layer.references.is_empty()).count())
 }
 
 /// Reads which layers there are and what they are for.
@@ -323,7 +540,16 @@ fn parse_added_sets(
     Ok(())
 }
 
+/// Layers that are decoded together (output layer set).
+struct OutputSet {
+    /// By nuh_layer_id, as bits.
+    layers: u64,
+    /// Those that are really needed for the output, by index.
+    necessary: u64,
+}
+
 /// Skips the sets of layers for output. The decoder outputs all layers.
+/// Returns all but the first, which is the base layer.
 fn skip_output_sets(
     r: &mut BitReader,
     layers: &[LayerInfo],
@@ -331,9 +557,10 @@ fn skip_output_sets(
     sets: &[u64],
     first_added: usize,
     profiles: usize,
-) -> Result<()> {
+) -> Result<Vec<OutputSet>> {
+    let mut outputs = Vec::new();
     if sets.len() < 2 {
-        return Ok(());
+        return Ok(outputs);
     }
     let count = sets.len() + r.ue_max(1023, "output layer set count")? as usize;
     let default = r.bits(2)?.min(2);
@@ -371,8 +598,9 @@ fn skip_output_sets(
                 r.skip(1)?;
             }
         }
+        outputs.push(OutputSet { layers: set, necessary });
     }
-    Ok(())
+    Ok(outputs)
 }
 
 /// rep_format() (F.7.3.2.1.2). Parts can be missing if `previous` has them.

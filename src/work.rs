@@ -5,8 +5,9 @@ use crate::error::{Error, Result};
 use crate::hash::PictureHash;
 use crate::params::{CtbLayout, Pps, Sps};
 use crate::picture::{Picture, NOT_DECODED};
-use crate::reference::{stored_motion, Band, RefPicture, Samples};
+use crate::reference::{details, stored_motion, Band, RefPicture, Samples};
 use crate::slice::SliceHeader;
+use crate::views::ViewRefs;
 use crate::{deblock, sao, HashCheck};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -21,6 +22,8 @@ pub(crate) type RefLists = [Vec<Arc<RefPicture>>; 2];
 pub(crate) struct Slice {
     pub header: SliceHeader,
     pub refs: Arc<RefLists>,
+    /// Only in 3D-HEVC streams.
+    pub views: Option<Arc<ViewRefs>>,
     /// The unescaped NAL unit without its header.
     pub data: Vec<u8>,
 }
@@ -84,6 +87,9 @@ impl Finisher {
         if (row + 1) % rows_per_band == 0 || row + 1 == height {
             let mut band = std::mem::take(&mut self.band);
             band.motion = stored_motion(pic, target.band_rows(0, index));
+            if let Some(views) = &pic.views {
+                band.details = details(pic, &views.partitions, target.band_rows(0, index));
+            }
             target.publish(index, band);
         }
     }
@@ -149,7 +155,7 @@ impl Work {
         target: Arc<RefPicture>,
         substitute: Option<Arc<RefPicture>>,
     ) -> Work {
-        let picture = Picture::new(&sps, target.poc);
+        let picture = Picture::new(&sps, target.poc, target.detailed);
         let finisher =
             Finisher { target, substitute, finished: 0, band: Band::default(), row: Vec::new() };
         Work { number, sps, pps, layout, picture, carry: None, finisher }
@@ -157,7 +163,7 @@ impl Work {
 
     /// Decodes a slice, but gives up as soon as `cancelled` is set.
     pub fn decode_slice(&mut self, slice: Slice, cancelled: &AtomicBool) -> Result<()> {
-        let Slice { header, refs, data } = slice;
+        let Slice { header, refs, views, data } = slice;
         if !header.dependent {
             // If this slice fails, dependent ones must not continue the last.
             self.carry = None;
@@ -177,6 +183,7 @@ impl Work {
             layout,
             &header,
             &refs,
+            views.as_deref(),
             picture,
             &data,
             self.carry.take(),

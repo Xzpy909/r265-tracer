@@ -2,7 +2,7 @@
 //! (prediction, deblocking, SAO) look up.
 
 use crate::cabac::Contexts;
-use crate::motion::Motion;
+use crate::motion::{Motion, Mv};
 use crate::params::{CtbLayout, Sps};
 use crate::slice::SliceHeader;
 use crate::Plane;
@@ -25,6 +25,44 @@ pub(crate) enum SaoMode {
 pub(crate) struct Sao {
     pub mode: SaoMode,
     pub offsets: [i16; 4],
+}
+
+/// How a coding unit is divided into prediction blocks (PartMode).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Partition {
+    #[default]
+    Whole,
+    /// Top and bottom; the first block has this many quarters of the height.
+    Rows(usize),
+    /// Left and right; the first block has this many quarters of the width.
+    Columns(usize),
+    Quarters,
+}
+
+/// More per-block data, only for 3D-HEVC.
+pub(crate) struct ViewMaps {
+    pub partitions: Vec<Partition>,
+    /// Disparity vector of the coding unit and ViewIdx that it leads to.
+    pub disparities: Vec<(Mv, u8)>,
+    /// The block takes over motion from another view, so that its vector may
+    /// lead away from here (IvMcFlag).
+    pub inter_view: Vec<bool>,
+    /// The block is predicted by view synthesis (VspMcFlag).
+    pub synthesized: Vec<bool>,
+    /// The residual of the unit is predicted (iv_res_pred_weight_idx).
+    pub residual_predicted: Vec<bool>,
+}
+
+impl ViewMaps {
+    fn new(units: usize) -> ViewMaps {
+        ViewMaps {
+            partitions: vec![Partition::Whole; units],
+            disparities: vec![(Mv::default(), 0); units],
+            inter_view: vec![false; units],
+            synthesized: vec![false; units],
+            residual_predicted: vec![false; units],
+        }
+    }
 }
 
 /// Per-block data uses units of 4x4 luma samples throughout.
@@ -58,6 +96,7 @@ pub(crate) struct Picture {
     /// Boundary strength for deblocking the left / top edge of each unit.
     pub edge_left: Vec<u8>,
     pub edge_top: Vec<u8>,
+    pub views: Option<Box<ViewMaps>>,
 
     /// Address of the slice each CTB belongs to, or `NOT_DECODED`.
     pub slice_addr: Vec<u32>,
@@ -70,7 +109,8 @@ pub(crate) struct Picture {
 }
 
 impl Picture {
-    pub fn new(sps: &Arc<Sps>, poc: i32) -> Picture {
+    /// `views` is set for 3D-HEVC.
+    pub fn new(sps: &Arc<Sps>, poc: i32, views: bool) -> Picture {
         let (sx, sy) = sps.chroma.subsampling();
         let planes = (0..sps.chroma.planes())
             .map(|c| {
@@ -102,6 +142,7 @@ impl Picture {
             any_keep: false,
             edge_left: vec![0; units],
             edge_top: vec![0; units],
+            views: views.then(|| Box::new(ViewMaps::new(units))),
             slice_addr: vec![NOT_DECODED; ctbs],
             slice_index: vec![0; ctbs],
             slices: Vec::new(),
