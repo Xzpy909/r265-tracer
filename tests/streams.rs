@@ -118,19 +118,29 @@ fn layers_are_bit_exact() {
         let frames = decode(split_annex_b(&stream), &all_layers());
         let mut layers = Vec::new();
         for frame in &frames {
-            let [layer] = &frame.layers[..] else { panic!("{name}: number of layers") };
-            assert_eq!((layer.id, layer.frame.poc), (1, frame.poc));
-            assert!(!layer.frame.damaged && layer.frame.hash != HashCheck::Mismatch, "{name}");
-            let mut picture = layer.frame.clone();
-            if let LayerKind::Alpha(_) = layer.kind {
+            let mut picture = match &frame.layers[..] {
+                [layer] => {
+                    assert_eq!((frame.layer, layer.id, layer.frame.layer), (0, 1, 1));
+                    layer.frame.clone()
+                }
+                // The stream changes to the other layer at picture 4.
+                [] if name == "switch" && frame.poc < 4 => continue,
+                [] if name == "switch" && frame.layer == 1 => frame.clone(),
+                _ => panic!("{name}: number of layers"),
+            };
+            assert_eq!(picture.poc, frame.poc);
+            assert!(!picture.damaged && picture.hash != HashCheck::Mismatch, "{name}");
+            if frame.layers.iter().any(|layer| matches!(layer.kind, LayerKind::Alpha(_))) {
                 picture.planes.truncate(1);
             }
             layers.push(picture);
         }
+        assert!(frames.windows(2).all(|f| f[0].poc < f[1].poc), "{name}");
         assert_eq!(line, format!("{name} 1 {} {:016x}", layers.len(), checksum(&layers)));
         // The base layer does not depend on the others.
         let base = decode(split_annex_b(&stream), &verifying());
         assert!(base.iter().all(|f| f.layers.is_empty()));
+        let frames: Vec<_> = frames.into_iter().filter(|f| f.layer == 0).collect();
         assert_eq!(checksum(&base), checksum(&frames), "{name}");
     }
 }
@@ -146,6 +156,15 @@ fn meaning_of_layers() {
         let layer = &frame.layers[0];
         assert_eq!((layer.kind, layer.view), (LayerKind::View, 0));
         assert_eq!((frame.eye, layer.frame.eye), (Some(Eye::Left), Some(Eye::Right)));
+    }
+
+    let frames = decode(split_annex_b(&stream("gamut")), &all_layers());
+    for frame in &frames {
+        let layer = &frame.layers[0];
+        assert_eq!(layer.kind, LayerKind::Enhancement);
+        assert_eq!((frame.width, frame.height, frame.bit_depth_luma), (64, 48, 8));
+        let larger = &layer.frame;
+        assert_eq!((larger.width, larger.height, larger.bit_depth_luma), (128, 96, 10));
     }
 }
 

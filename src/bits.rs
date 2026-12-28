@@ -52,6 +52,7 @@ pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
+#[derive(Clone)]
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -91,11 +92,6 @@ impl<'a> BitReader<'a> {
     /// Goes to the start of the next byte, unless it is at one.
     pub fn align(&mut self) {
         self.pos = self.pos.next_multiple_of(8);
-    }
-
-    /// Number of bits before the current position.
-    pub fn position(&self) -> usize {
-        self.pos
     }
 
     /// ue(v)

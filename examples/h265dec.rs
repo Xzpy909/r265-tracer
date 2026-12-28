@@ -114,7 +114,7 @@ fn decode_raw(
 fn take(frame: &Frame, summary: &mut Summary, output: &mut Output) -> std::io::Result<()> {
     summary.frames += 1;
     let layers = frame.layers.iter().map(|layer| (layer.id, &layer.frame));
-    for (layer, frame) in [(0, frame)].into_iter().chain(layers) {
+    for (layer, frame) in [(frame.layer, frame)].into_iter().chain(layers) {
         summary.damaged += frame.damaged as u32;
         summary.matching += (frame.hash == HashCheck::Match) as u32;
         summary.different += (frame.hash == HashCheck::Mismatch) as u32;

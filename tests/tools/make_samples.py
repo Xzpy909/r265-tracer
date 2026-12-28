@@ -1,13 +1,13 @@
 """Creates the files in tests/data.
 
 Usage: make_samples.py <directory with stress streams> <directory with HM>
-       <directory with HTM>
+       <directory with HTM> <directory with SHM>
 
 Needs ffmpeg with libx265, libde265-dec265, MP4Box (GPAC), mkvmerge and the programs
 TAppEncoderStatic and TAppDecoderStatic of HM, the reference software (ITU-T
-H.265.2), as well as TAppEncoderStatic of HTM, built with HEVC_EXT=1. FFmpeg
-must be recent enough for the alpha channel in H.265 (FFmpeg 9 is). The pictures are synthetic
-(ffmpeg's test sources). Expected results come from other decoders, never from
+H.265.2), as well as TAppEncoderStatic of HTM, built with HEVC_EXT=1, and of
+SHM. FFmpeg must be recent enough for the alpha channel in H.265 (FFmpeg 9 is).
+The pictures are synthetic (ffmpeg's test sources). Expected results come from other decoders, never from
 r265-tracer: checksums.txt holds the number of frames and the FNV-1a hash of
 all their planes. Streams from x265 are decoded with FFmpeg and also carry an
 MD5 hash of each picture from the encoder.
@@ -205,6 +205,45 @@ def write_stereo(htm):
     return (work / "out1.yuv").read_bytes()
 
 
+# Sizes and bits per sample of two layers, filter for the lower one, and options.
+SCALABLE = {
+    "spatial": ((96, 64, 8), (144, 96, 8), "null", []),
+    "gamut": ((64, 48, 8), (128, 96, 10), "hue=h=20:s=0.7",
+              ["--CGS=1", "--Profile2=scalable-main10"]),
+    # From picture 4 on, the higher layer takes over.
+    "switch": ((96, 64, 8), (144, 96, 8), "null",
+               ["--AdaptiveResolutionChange=4", "--CrossLayerIrapAlignFlag=0",
+                "--CrossLayerPictureTypeAlignFlag=0", "--IntraPeriod0=4", "--IntraPeriod1=4",
+                "--DecodingRefreshType=1"]),
+}  # fmt: skip
+
+
+def write_scalable(shm, name):
+    """Writes a stream with two sizes. Returns both layers from the encoder."""
+    work = pathlib.Path("/tmp")
+    *formats, change, options = SCALABLE[name]
+    path = DATA / f"{name}.hevc"
+    arguments = [shm / "bin/TAppEncoderStatic"]
+    for config in ["encoder_lowdelay_P_scalable.cfg", "layers.cfg"]:
+        (work / config).write_text((shm / "cfg" / config).read_text().replace("\r", ""))
+        arguments += ["-c", work / config]
+    for i, (width, height, depth) in enumerate(formats):
+        pix_fmt = "yuv420p" if depth == 8 else f"yuv420p{depth}le"
+        crop = "crop={}:{}:40:20".format(*formats[1])
+        run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=288x192:r=25",
+            "-frames:v", "6", "-vf", f"{crop},{'null' if i else change},scale={width}:{height},"
+            f"format={pix_fmt}", "-f", "rawvideo", work / f"in{i}.yuv")  # fmt: skip
+        layer = {"InputFile": work / f"in{i}.yuv", "ReconFile": work / f"out{i}.yuv",
+                 "SourceWidth": width, "SourceHeight": height, "FrameRate": 25,
+                 "InputBitDepth": depth, "InternalBitDepth": depth, "OutputBitDepth": depth,
+                 "RepFormatIdx": i, "LayerPTLIndex": i + 1, "IntraPeriod": 8,
+                 "QP": 32}  # fmt: skip
+        arguments += [f"--{key}{i}={value}" for key, value in layer.items()]
+    levels = [f"--Level{i}=3.1" for i in range(3)]
+    run(*arguments, "-b", path, "-f", "6", *levels, *options)
+    return [(work / f"out{i}.yuv").read_bytes() for i in range(2)]
+
+
 def write_files():
     """Writes the clip. A cut one starts at a picture that is no key frame."""
     clip = DATA / "clip.mp4"
@@ -281,11 +320,17 @@ def main():
     add(write_overshoot(), check=False)
     lines.append(f"cross_depth 3 {fnv(write_cross_depth(pathlib.Path(sys.argv[2]))):016x}\n")
     layers = [("alpha", write_alpha()), ("stereo", write_stereo(pathlib.Path(sys.argv[3])))]
+    # FFmpeg refuses scalable streams.
+    scalable = {name: write_scalable(pathlib.Path(sys.argv[4]), name) for name in SCALABLE}
+    for name, (base, _) in scalable.items():
+        lines.append(f"{name} {5 if name == 'switch' else 6} {fnv(base):016x}\n")
     (DATA / "layers.txt").write_text(
-        "".join(f"{name} 1 6 {fnv(output):016x}\n" for name, output in layers))  # fmt: skip
+        "".join(f"{name} 1 {2 if name == 'switch' else 6} {fnv(output):016x}\n"
+                for name, output in layers + [(n, both[1]) for n, both in scalable.items()]))
     for name, _ in layers:
-        output = decode_ffmpeg(DATA / f"{name}.hevc", "-pix_fmt", "yuv420p")
-        lines.append(f"{name} 6 {fnv(output):016x}\n")
+        path = DATA / f"{name}.hevc"
+        output = decode_ffmpeg(path, "-pix_fmt", "yuv420p")
+        lines.append(f"{name} {frame_count(path)} {fnv(output):016x}\n")
     for name, arguments in X265.items():
         path = DATA / f"{name}.hevc"
         path.write_bytes(encode(*arguments))

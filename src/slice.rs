@@ -51,7 +51,7 @@ pub(crate) struct LayerContext<'a> {
     pub temporal_id: u32,
 }
 
-/// How a picture changes the counting of the POC in a higher layer (F.7.4.7.1).
+/// How a picture changes the counting of the POC (F.7.4.7.1).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PocReset {
     /// poc_reset_idc
@@ -324,11 +324,15 @@ impl SliceHeader {
         }
         if pps.slice_header_extension {
             let len = r.ue_max(256, "slice header extension")?;
-            let end = r.position() + len as usize * 8;
-            if let Some(layer) = layer {
-                header.poc_reset = parse_poc_reset(r, len, nal_type, sps, pps, layer)?;
+            if let Some(context) = layer {
+                let reset = parse_poc_reset(&mut r.clone(), len, nal_type, sps, pps, context);
+                // The base layer has to work without it.
+                header.poc_reset = match reset {
+                    Err(_) if context.layer.id == 0 => PocReset::default(),
+                    reset => reset?,
+                };
             }
-            r.skip(end.checked_sub(r.position()).ok_or(Error::Invalid("slice header extension"))?)?;
+            r.skip(len as usize * 8)?;
         }
         header.no_output_of_prior_pics = no_output_of_prior_pics;
         header.data_offset = r.byte_alignment()?;
@@ -355,7 +359,7 @@ impl SliceHeader {
         let mut long_term_refs = Vec::new();
         let mut temporal_mvp = false;
         let idr = nal_type == 19 || nal_type == 20;
-        if !idr || layer.is_some_and(|l| !l.layer.poc_lsb_not_present) {
+        if !idr || layer.is_some_and(|l| l.layer.id != 0 && !l.layer.poc_lsb_not_present) {
             poc_lsb = r.bits(sps.poc_lsb_bits)?;
         }
         if !idr {
