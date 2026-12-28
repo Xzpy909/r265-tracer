@@ -14,10 +14,22 @@ pub(crate) struct Config {
 
 impl Config {
     pub fn parse(data: &[u8]) -> Result<Config> {
-        let (&[flags, arrays], mut rest) = data
-            .get(21..23)
-            .and_then(|b| Some((<&[u8; 2]>::try_from(b).ok()?, &data[23..])))
-            .ok_or(Error::Truncated)?;
+        let [_, flags, rest @ ..] = data.get(20..).ok_or(Error::Truncated)? else {
+            return Err(Error::Truncated);
+        };
+        let parameter_sets = Self::parse_arrays(rest)?;
+        Ok(Config { parameter_sets, length_size: (flags & 3) as usize + 1 })
+    }
+
+    /// Adds the sets for higher layers from a record of its own (lhvC).
+    pub fn add_layers(&mut self, data: &[u8]) -> Result<()> {
+        let arrays = data.get(5..).ok_or(Error::Truncated)?;
+        self.parameter_sets.extend(Self::parse_arrays(arrays)?);
+        Ok(())
+    }
+
+    fn parse_arrays(data: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let (arrays, mut rest) = data.split_first().ok_or(Error::Truncated)?;
         let mut take = |n: usize| -> Result<&[u8]> {
             let head = rest.get(..n).ok_or(Error::Truncated)?;
             rest = &rest[n..];
@@ -25,14 +37,14 @@ impl Config {
         };
         let number = |b: &[u8]| b.iter().fold(0, |v, &b| v << 8 | b as usize);
         let mut parameter_sets = Vec::new();
-        for _ in 0..arrays {
+        for _ in 0..*arrays {
             let count = number(&take(3)?[1..]);
             for _ in 0..count {
                 let size = number(take(2)?);
                 parameter_sets.push(take(size)?.to_vec());
             }
         }
-        Ok(Config { parameter_sets, length_size: (flags & 3) as usize + 1 })
+        Ok(parameter_sets)
     }
 }
 

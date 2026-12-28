@@ -3,7 +3,8 @@
 //! of the files.
 
 use r265_tracer::{
-    split_annex_b, starts_key_frame, Decoder, Error, Frame, HashCheck, Hdr, Options, Scan,
+    split_annex_b, starts_key_frame, Decoder, Error, Eye, Frame, HashCheck, Hdr, LayerKind,
+    Options, Scan,
 };
 use std::path::Path;
 
@@ -100,6 +101,70 @@ fn streams_are_bit_exact() {
         let line = format!("{name} {} {:016x}", frames.len(), checksum(&frames));
         assert!(checksums.lines().any(|l| l == line), "{name} differs");
     }
+}
+
+fn all_layers() -> Options {
+    let mut options = verifying();
+    options.layers = true;
+    options
+}
+
+#[test]
+fn layers_are_bit_exact() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/layers.txt");
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let name = line.split(' ').next().unwrap();
+        let stream = stream(name);
+        let frames = decode(split_annex_b(&stream), &all_layers());
+        let mut layers = Vec::new();
+        for frame in &frames {
+            let [layer] = &frame.layers[..] else { panic!("{name}: number of layers") };
+            assert_eq!((layer.id, layer.frame.poc), (1, frame.poc));
+            assert!(!layer.frame.damaged && layer.frame.hash != HashCheck::Mismatch, "{name}");
+            let mut picture = layer.frame.clone();
+            if let LayerKind::Alpha(_) = layer.kind {
+                picture.planes.truncate(1);
+            }
+            layers.push(picture);
+        }
+        assert_eq!(line, format!("{name} 1 {} {:016x}", layers.len(), checksum(&layers)));
+        // The base layer does not depend on the others.
+        let base = decode(split_annex_b(&stream), &verifying());
+        assert!(base.iter().all(|f| f.layers.is_empty()));
+        assert_eq!(checksum(&base), checksum(&frames), "{name}");
+    }
+}
+
+#[test]
+fn meaning_of_layers() {
+    let frames = decode(split_annex_b(&stream("alpha")), &all_layers());
+    let LayerKind::Alpha(info) = frames[0].layers[0].kind else { panic!("no alpha") };
+    assert_eq!((info.premultiplied, info.transparent, info.opaque), (Some(false), 0, 255));
+
+    let frames = decode(split_annex_b(&stream("stereo")), &all_layers());
+    for frame in &frames {
+        let layer = &frame.layers[0];
+        assert_eq!((layer.kind, layer.view), (LayerKind::View, 0));
+        assert_eq!((frame.eye, layer.frame.eye), (Some(Eye::Left), Some(Eye::Right)));
+    }
+}
+
+/// A lost picture of a higher layer must not affect the base layer.
+#[test]
+fn damage_in_a_layer() {
+    let stream = stream("stereo");
+    let mut lost = 0;
+    let nals = split_annex_b(&stream).into_iter().filter(|nal| {
+        let second_view = nal_type(nal) < 32 && nal[1] >> 3 == 1;
+        lost += second_view as u32;
+        !(second_view && lost == 2)
+    });
+    let frames = decode(nals, &all_layers());
+    assert_eq!(frames.len(), 6);
+    assert!(frames.iter().all(|f| !f.damaged && f.hash == HashCheck::Match));
+    assert_eq!(frames.iter().filter(|f| f.layers.is_empty()).count(), 1);
+    assert!(frames.iter().flat_map(|f| &f.layers).any(|l| l.frame.damaged));
+    assert!(frames.iter().flat_map(|f| &f.layers).any(|l| !l.frame.damaged));
 }
 
 #[test]
@@ -472,6 +537,7 @@ fn damaged_streams_do_not_panic() {
     let mut options = Options::default();
     options.max_pixels = 1 << 17;
     options.start_anywhere = true;
+    options.layers = true;
     let inputs = streams();
     let run = |(name, original): &(String, Vec<u8>)| {
         for round in 0..rounds {

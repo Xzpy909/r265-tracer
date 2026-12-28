@@ -88,6 +88,16 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    /// Goes to the start of the next byte, unless it is at one.
+    pub fn align(&mut self) {
+        self.pos = self.pos.next_multiple_of(8);
+    }
+
+    /// Number of bits before the current position.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
     /// ue(v)
     pub fn ue(&mut self) -> Result<u32> {
         let mut zeros = 0;

@@ -71,6 +71,16 @@ fn orientation_and_pixel_aspect() {
 }
 
 #[test]
+fn second_view() {
+    let mut options = Options::default();
+    options.layers = true;
+    let mut video = Video::open(Cursor::new(file("clip_stereo.mp4")), options).unwrap();
+    let frames = frames(&mut video);
+    assert_eq!(frames.len(), 6);
+    assert!(frames.iter().all(|f| f.layers.len() == 1 && !f.layers[0].frame.damaged));
+}
+
+#[test]
 fn dolby_vision_profile() {
     for name in ["clip_dolby.mp4", "clip_dolby.mkv"] {
         let mut video = open(file(name)).unwrap();

@@ -3,8 +3,10 @@
 
 use crate::bits::BitReader;
 use crate::error::Result;
+use crate::layers::LayerInfo;
 use crate::params::Vui;
-use crate::{ContentLight, Hdr, MasteringDisplay, Scan};
+use crate::{AlphaInfo, ContentLight, Eye, Hdr, LayerKind, MasteringDisplay, Scan};
+use std::collections::BTreeMap;
 
 /// The messages in the unescaped payload of an SEI NAL unit: kind and contents.
 fn messages(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
@@ -114,4 +116,95 @@ impl PictureInfo {
             _ => Scan::Frame,
         }
     }
+}
+
+/// What SEI messages say about the layers of a stream.
+#[derive(Default)]
+pub(crate) struct LayerMessages {
+    /// ViewId for the left and the right eye.
+    eyes: Option<(u32, u32)>,
+    alpha: BTreeMap<u8, AlphaInfo>,
+}
+
+impl LayerMessages {
+    /// Adds the messages of an SEI NAL unit that belongs to a layer. Damaged
+    /// ones are ignored.
+    pub fn update(&mut self, data: &[u8], layer: u8) {
+        for (kind, message) in messages(data) {
+            let r = &mut BitReader::new(message);
+            if kind == 176 {
+                if let Ok(eyes) = parse_eyes(r) {
+                    self.eyes = Some(eyes);
+                }
+            } else if kind == 165 {
+                match parse_alpha(r) {
+                    Ok(Some(info)) => _ = self.alpha.insert(layer, info),
+                    _ => _ = self.alpha.remove(&layer),
+                }
+            }
+        }
+    }
+
+    /// x265 sends the message with the base layer.
+    fn alpha_info(&self, layer: u8) -> Option<AlphaInfo> {
+        self.alpha.get(&layer).or(self.alpha.get(&0)).copied()
+    }
+
+    pub fn eye(&self, view: u32) -> Option<Eye> {
+        let (left, right) = self.eyes?;
+        match view {
+            _ if left == right => None,
+            _ if view == left => Some(Eye::Left),
+            _ if view == right => Some(Eye::Right),
+            _ => None,
+        }
+    }
+
+    pub fn kind(&self, layer: &LayerInfo, bit_depth: u32) -> LayerKind {
+        match layer.auxiliary {
+            0 if layer.depth => LayerKind::Depth,
+            0 if layer.dependency == 0 && layer.view_order != 0 => LayerKind::View,
+            0 => LayerKind::Enhancement,
+            1 => LayerKind::Alpha(self.alpha_info(layer.id).unwrap_or(AlphaInfo {
+                premultiplied: None,
+                transparent: 0,
+                opaque: (1 << bit_depth) - 1,
+            })),
+            2 => LayerKind::Depth,
+            _ => LayerKind::Other,
+        }
+    }
+}
+
+/// Start of three_dimensional_reference_displays_info() (G.14.2.3).
+fn parse_eyes(r: &mut BitReader) -> Result<(u32, u32)> {
+    r.ue()?;
+    if r.flag()? {
+        r.ue()?;
+    }
+    r.ue()?;
+    Ok((r.ue()?, r.ue()?))
+}
+
+/// alpha_channel_info() (F.14.2.8). `None` ends the effect of an earlier one.
+fn parse_alpha(r: &mut BitReader) -> Result<Option<AlphaInfo>> {
+    if r.flag()? {
+        return Ok(None);
+    }
+    let premultiplied = match r.bits(3)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let bits = r.bits(3)? + 9;
+    let (transparent, opaque) = (r.bits(bits)?, r.bits(bits)?);
+    // The message can ask to add one to the samples above the lower value, so
+    // that they reach a power of two.
+    let step = r.flag()? as u32;
+    let sample = |value: u32, other: u32| if value > other { value - step } else { value };
+    Ok(Some(AlphaInfo {
+        premultiplied,
+        transparent: sample(transparent, opaque),
+        opaque: sample(opaque, transparent),
+    }))
 }

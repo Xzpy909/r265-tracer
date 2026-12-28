@@ -881,7 +881,7 @@ fn write_picture(
         }
         probe.trailing();
         let header =
-            SliceHeader::parse(nal_type, &probe.bytes, sps, pps, previous.as_ref()).unwrap();
+            SliceHeader::parse(nal_type, &probe.bytes, sps, pps, previous.as_ref(), None).unwrap();
         pic.slices.push(header.clone());
 
         let mut cabac = Cabac::new(&[], 0);

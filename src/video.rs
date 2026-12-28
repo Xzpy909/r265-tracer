@@ -110,8 +110,7 @@ impl<R: Read + Seek> Video<R> {
 
     fn push_parameter_sets(&mut self) -> Result<()> {
         for set in self.container.parameter_sets() {
-            let result = self.decoder.push_nal(set);
-            note(result, &mut self.problem)?;
+            push(&mut self.decoder, set, &mut self.problem)?;
         }
         Ok(())
     }
@@ -141,7 +140,7 @@ impl<R: Read + Seek> Video<R> {
                 }
                 self.decoder.set_timestamp(Some(packet.timestamp));
                 for nal in packet.nals() {
-                    note(self.decoder.push_nal(nal), &mut self.problem)?;
+                    push(&mut self.decoder, nal, &mut self.problem)?;
                 }
                 self.decoder.end_picture();
                 Ok(())
@@ -153,6 +152,18 @@ impl<R: Read + Seek> Video<R> {
             }
             Err(error) => note(Err(error), &mut self.problem),
         }
+    }
+}
+
+fn push(decoder: &mut Decoder, nal: &[u8], problem: &mut Option<Error>) -> Result<()> {
+    match (decoder.push_nal(nal), nal) {
+        // The base layer can be shown if there is a problem with others. The
+        // set for all layers only matters to those.
+        (Err(error), &[first, second, ..]) if first & 1 != 0 || second >> 3 != 0 || first == 64 => {
+            problem.get_or_insert(error);
+            Ok(())
+        }
+        (result, _) => note(result, problem),
     }
 }
 

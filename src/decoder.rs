@@ -3,10 +3,11 @@
 
 use crate::bits;
 use crate::error::{Error, Result};
+use crate::layers::{LayerInfo, Vps, MAX_LAYERS};
 use crate::params::{CtbLayout, Pps, Sps};
-use crate::reference::RefPicture;
+use crate::reference::{Companion, RefPicture};
 use crate::sei::{self, PictureInfo};
-use crate::slice::{self, RefInfo, SliceHeader, SliceType};
+use crate::slice::{self, LayerContext, RefInfo, SliceHeader, SliceType};
 use crate::work::{Condition, Pool, RefLists, Slice, Work};
 use crate::{hash, Frame, Hdr, Options};
 use std::collections::{BTreeMap, VecDeque};
@@ -36,6 +37,8 @@ enum Marking {
 /// A picture in the decoded picture buffer.
 struct Stored {
     picture: Arc<RefPicture>,
+    /// Its POC as later pictures of the layer count.
+    poc: i32,
     marking: Marking,
     wanted_for_output: bool,
     /// Pictures that came after it in decoding order while it was waiting.
@@ -66,6 +69,8 @@ struct ReferenceSet {
     before: Vec<Reference>,
     after: Vec<Reference>,
     long_term: Vec<Reference>,
+    /// Pictures of other layers, in two groups by the position of their view.
+    layers: [Vec<Reference>; 2],
     /// See [`Condition`].
     lost: Option<u64>,
     start: Option<u64>,
@@ -79,7 +84,164 @@ enum State {
     Collecting(Box<dyn FnOnce() -> Work + Send>, Vec<Slice>),
 }
 
+/// State of a layer from one picture to the next.
+struct Sequence {
+    stored: Vec<Stored>,
+    /// The next picture starts a new sequence: at the start of the stream
+    /// and after an end of sequence NAL unit.
+    start: bool,
+    /// Leading pictures of the last key frame refer to pictures before it
+    /// that are not there.
+    skip_leading: bool,
+    /// The last picture was left out on purpose.
+    skipping: bool,
+    /// Kind and lowest bits of the POC of the last picture that was started.
+    last_started: Option<(u8, u32)>,
+    /// POC of the last picture that others can count from (prevTid0Pic).
+    previous_poc: i32,
+    /// Parameter sets of the last picture.
+    sps: Option<Arc<Sps>>,
+    pps: Option<Arc<Pps>>,
+}
+
+impl Default for Sequence {
+    fn default() -> Sequence {
+        Sequence {
+            stored: Vec::new(),
+            start: true,
+            skip_leading: false,
+            skipping: true,
+            last_started: None,
+            previous_poc: 0,
+            sps: None,
+            pps: None,
+        }
+    }
+}
+
+impl Sequence {
+    /// Finds the whole POC from its lowest bits (8.3.1).
+    fn count_poc(&self, lsb: i32, sps: &Sps) -> i32 {
+        let range = 1i32 << sps.poc_lsb_bits;
+        let previous_lsb = self.previous_poc & (range - 1);
+        let poc = self.previous_poc.wrapping_sub(previous_lsb).wrapping_add(lsb);
+        if lsb < previous_lsb && previous_lsb - lsb >= range / 2 {
+            poc.wrapping_add(range)
+        } else if lsb > previous_lsb && lsb - previous_lsb > range / 2 {
+            poc.wrapping_sub(range)
+        } else {
+            poc
+        }
+    }
+
+    /// Marks the stored pictures and collects the references of the current
+    /// one (8.3.2). For missing pictures it takes the nearest one there is, or
+    /// a grey one.
+    fn reference_picture_set(
+        &mut self,
+        header: &SliceHeader,
+        sps: &Arc<Sps>,
+        poc: i32,
+        number: u64,
+        points: &[RecoveryPoint],
+    ) -> ReferenceSet {
+        let mut set = ReferenceSet::default();
+        let mut markings = vec![Marking::Unused; self.stored.len()];
+        let mut find = |wanted: i32, mask: i32, marking: Marking| {
+            let found = self.stored.iter().position(|s| {
+                let usable = match marking {
+                    Marking::LongTerm => s.marking != Marking::Unused,
+                    _ => s.marking == Marking::ShortTerm,
+                };
+                usable && s.poc & mask == wanted & mask && s.picture.matches(sps)
+            });
+            if let Some(i) = found {
+                markings[i] = marking;
+            }
+            found.map(|i| (self.stored[i].picture.clone(), self.stored[i].poc))
+        };
+        let mut grey = None;
+        let mut missing = Vec::new();
+        let mut reference = |found: Option<(Arc<RefPicture>, i32)>, poc: i32, long_term: bool| {
+            let picture = found.map(|found| found.0).unwrap_or_else(|| {
+                missing.push(poc);
+                let others = self.stored.iter().filter(|s| s.picture.matches(sps));
+                match others.min_by_key(|s| s.poc.abs_diff(poc)) {
+                    Some(nearest) => nearest.picture.clone(),
+                    None => {
+                        grey.get_or_insert_with(|| Arc::new(RefPicture::grey(sps, poc))).clone()
+                    }
+                }
+            });
+            Reference { info: RefInfo { poc, long_term, layer: 0 }, picture }
+        };
+
+        let range = 1i32 << sps.poc_lsb_bits;
+        for entry in &header.long_term_refs {
+            let mut wanted = entry.poc_lsb as i32;
+            let mut mask = range - 1;
+            if entry.msb_present {
+                let cycles = (entry.msb_cycle as i32).wrapping_mul(range);
+                wanted = wanted.wrapping_add(poc & !mask).wrapping_sub(cycles);
+                mask = -1;
+            }
+            let found = find(wanted, mask, Marking::LongTerm);
+            if entry.used {
+                let poc = found.as_ref().map_or(wanted, |found| found.1);
+                set.long_term.push(reference(found, poc, true));
+            }
+        }
+        let sets = &header.short_term_refs;
+        for (entries, list) in [(&sets.before, &mut set.before), (&sets.after, &mut set.after)] {
+            for entry in entries {
+                let wanted = poc.wrapping_add(entry.delta_poc);
+                let found = find(wanted, -1, Marking::ShortTerm);
+                if entry.used {
+                    list.push(reference(found, wanted, false));
+                }
+            }
+        }
+        for (stored, marking) in self.stored.iter_mut().zip(markings) {
+            stored.marking = marking;
+        }
+        // A missing picture from before a recovery point was lost before it.
+        let lost = missing.iter().map(|&missing| {
+            let after = points.iter().filter(|p| missing < p.poc).map(|p| p.number).min();
+            after.unwrap_or(number + 1).saturating_sub(1)
+        });
+        set.lost = lost.max();
+        // Once a recovery point has been reached, what was before it has no
+        // effect any more.
+        set.start = points.iter().filter(|p| p.recovered <= poc).map(|p| p.number).max();
+        set
+    }
+}
+
+/// Pictures of all layers for the same time (access unit).
+#[derive(Default)]
+struct Unit {
+    pictures: Vec<(u8, Arc<RefPicture>)>,
+    /// Decoding can start here in all layers, without key frames.
+    recovers: bool,
+    /// The base layer is complete but has not been considered for output, so
+    /// that pictures of higher layers can join it.
+    pending: Option<Arc<Sps>>,
+}
+
+/// Parameter sets as they came, for higher layers: these can only make sense
+/// of them once they know which layer they are for. By kind, id and layer,
+/// with a number that grows with time.
+type RawSets = BTreeMap<(u8, u32, u8), (u64, Vec<u8>)>;
+
+/// What a slice needs besides its own header.
+struct Sets {
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
+    vps: Option<Arc<Vps>>,
+}
+
 struct Current {
+    layer: u8,
     sps: Arc<Sps>,
     pps: Arc<Pps>,
     picture: Arc<RefPicture>,
@@ -107,8 +269,14 @@ pub struct Decoder {
     /// Whether the VPS says that the stream has a base layer. If not, that is
     /// missing on purpose, or it is H.264 video that comes separately.
     base_layer: bool,
+    /// Only for higher layers.
+    vps: BTreeMap<u32, Arc<Vps>>,
+    raw_sets: RawSets,
+    raw_count: u64,
     current: Option<Current>,
-    stored: Vec<Stored>,
+    base: Sequence,
+    higher: BTreeMap<u8, Sequence>,
+    unit: Unit,
     ready: VecDeque<Arc<RefPicture>>,
     /// Number of threads, and the threads if they have been started.
     threads: usize,
@@ -116,16 +284,6 @@ pub struct Decoder {
     /// No more pictures will come, so it makes sense to wait for those that
     /// are being decoded.
     draining: bool,
-    /// The next picture starts a new sequence: at the start of the stream
-    /// and after an end of sequence NAL unit.
-    sequence_start: bool,
-    /// Leading pictures of the last key frame refer to pictures before it
-    /// that are not there.
-    skip_leading: bool,
-    /// The last picture was left out on purpose.
-    skipping: bool,
-    /// Kind and lowest bits of the POC of the last picture that was started.
-    last_started: Option<(u8, u32)>,
     /// Number of pictures started so far.
     count: u64,
     /// POC distance from a recovery point SEI message for the next picture.
@@ -136,8 +294,7 @@ pub struct Decoder {
     hdr: Hdr,
     next_hdr: Hdr,
     next_info: PictureInfo,
-    /// POC of the last picture that others can count from (prevTid0Pic).
-    previous_poc: i32,
+    layer_info: sei::LayerMessages,
 }
 
 impl Decoder {
@@ -151,16 +308,17 @@ impl Decoder {
             sps: BTreeMap::new(),
             pps: BTreeMap::new(),
             base_layer: true,
+            vps: BTreeMap::new(),
+            raw_sets: BTreeMap::new(),
+            raw_count: 0,
             current: None,
-            stored: Vec::new(),
+            base: Sequence::default(),
+            higher: BTreeMap::new(),
+            unit: Unit::default(),
             ready: VecDeque::new(),
             threads,
             pool: None,
             draining: false,
-            sequence_start: true,
-            skip_leading: false,
-            skipping: true,
-            last_started: None,
             count: 1,
             recovery_distance: None,
             recovery_points: Vec::new(),
@@ -168,7 +326,7 @@ impl Decoder {
             hdr: Hdr::default(),
             next_hdr: Hdr::default(),
             next_info: PictureInfo::default(),
-            previous_poc: 0,
+            layer_info: sei::LayerMessages::default(),
         }
     }
 
@@ -190,20 +348,35 @@ impl Decoder {
             if nal_type < 32 && !self.base_layer {
                 return Err(Error::Unsupported("stream without a base layer"));
             }
-            return Ok(());
+            if !self.options.layers || layer as usize >= MAX_LAYERS {
+                return Ok(());
+            }
+            return self.push_layer_nal(nal_type, layer, (second & 7) as u32 - 1, payload);
+        }
+        if self.options.layers {
+            self.keep_raw_set(nal_type, layer, payload);
         }
         match nal_type {
             0..=9 | BLA_W_LP..=CRA => {
-                let base_layer = second & 7 == 1;
-                self.slice_segment(nal_type, base_layer, bits::unescape(payload))
+                let temporal_id = (second & 7) as u32 - 1;
+                self.slice_segment(nal_type, 0, temporal_id, bits::unescape(payload))
             }
             // Parameter sets, delimiters and prefix SEI messages precede the
             // first slice of a picture.
             32..=39 => {
                 self.finish_picture();
+                // Only sets and messages can also come between two layers.
+                if !self.options.layers || (35..=38).contains(&nal_type) {
+                    self.finish_unit();
+                }
                 match nal_type {
-                    // vps_base_layer_internal_flag, vps_base_layer_available_flag
-                    32 => self.base_layer = payload.first().map_or(true, |b| b & 0x0c == 0x0c),
+                    32 => {
+                        // vps_base_layer_internal_flag, vps_base_layer_available_flag
+                        self.base_layer = payload.first().map_or(true, |b| b & 0x0c == 0x0c);
+                        if self.options.layers {
+                            self.video_parameter_set(&bits::unescape(payload))?;
+                        }
+                    }
                     33 => {
                         let data = bits::unescape(payload);
                         let sps = Sps::parse(&data).map_err(|error| {
@@ -229,6 +402,7 @@ impl Decoder {
                     39 => {
                         let data = bits::unescape(payload);
                         self.next_info.update(&data);
+                        self.layer_info.update(&data, 0);
                         if let Some(distance) = sei::recovery_point(&data)? {
                             self.recovery_distance = Some(distance);
                         }
@@ -238,10 +412,10 @@ impl Decoder {
                 }
                 Ok(())
             }
-            40 => self.suffix_sei(&bits::unescape(payload)),
+            40 => self.suffix_sei(0, &bits::unescape(payload)),
             // Unspecified by H.265 and used by Dolby Vision for its metadata.
             62 => {
-                if let Some(current) = &self.current {
+                if let Some(current) = self.current.as_ref().filter(|c| c.layer == 0) {
                     let _ = current.picture.dolby_vision.set(nal.to_vec());
                 }
                 Ok(())
@@ -256,7 +430,7 @@ impl Decoder {
     /// this after the last NAL unit of a picture to get frames one picture
     /// earlier.
     pub fn end_picture(&mut self) {
-        self.finish_picture();
+        self.finish_unit();
     }
 
     /// Declares the end of the stream: all remaining pictures become ready.
@@ -264,10 +438,10 @@ impl Decoder {
     /// Decoding can go on afterwards with a key frame, for example after
     /// seeking.
     pub fn flush(&mut self) {
-        self.finish_picture();
+        self.finish_unit();
         self.output_all();
         self.end_sequence();
-        self.skipping = true;
+        self.base.skipping = true;
         self.draining = true;
     }
 
@@ -280,10 +454,11 @@ impl Decoder {
             pool.cancel();
         }
         self.current = None;
-        self.stored.clear();
+        self.unit = Unit::default();
+        self.base.stored.clear();
         self.ready.clear();
         self.end_sequence();
-        self.skipping = true;
+        self.base.skipping = true;
         self.timestamp = None;
     }
 
@@ -293,7 +468,7 @@ impl Decoder {
     /// interpret the value and hands it out as [`Frame::timestamp`], in the
     /// order in which the pictures are shown.
     pub fn set_timestamp(&mut self, timestamp: Option<i64>) {
-        self.finish_picture();
+        self.finish_unit();
         self.timestamp = timestamp;
     }
 
@@ -311,8 +486,10 @@ impl Decoder {
     }
 
     fn end_sequence(&mut self) {
-        self.sequence_start = true;
-        self.last_started = None;
+        self.base.start = true;
+        self.base.last_started = None;
+        self.higher.clear();
+        self.layer_info = sei::LayerMessages::default();
         self.recovery_distance = None;
         self.next_hdr = Hdr::default();
         self.next_info = PictureInfo::default();
@@ -324,33 +501,44 @@ impl Decoder {
     /// After [`flush`](Decoder::flush) this waits for pictures that other
     /// threads are still decoding, and `None` means that there are no more.
     pub fn next_frame(&mut self) -> Option<Frame> {
-        if !self.draining && !self.ready.front()?.is_finished() {
+        if !self.draining && !self.ready.front()?.is_ready() {
             return None;
         }
         self.ready.pop_front().map(|picture| picture.to_frame())
     }
 
-    fn slice_segment(&mut self, nal_type: u8, base_layer: bool, data: Vec<u8>) -> Result<()> {
+    /// Slices of all layers.
+    fn slice_segment(
+        &mut self,
+        nal_type: u8,
+        layer: u8,
+        temporal_id: u32,
+        data: Vec<u8>,
+    ) -> Result<()> {
         let (first, pps_id) = slice::peek_pps_id(nal_type, &data)?;
         // Parameter sets cannot change while a picture is being decoded.
-        let sets = self.pps.get(&pps_id).ok_or(Error::Invalid("missing PPS")).and_then(|pps| {
-            let sps = self.sps.get(&pps.sps_id).ok_or(Error::Invalid("missing SPS"))?;
-            Ok((sps.clone(), pps.clone()))
+        let sets = self.find_sets(layer, pps_id);
+        let current = self.current.as_ref().filter(|c| c.layer == layer);
+        let previous = current.and_then(|c| c.last_header.as_ref());
+        let header = sets.and_then(|sets| {
+            let vps = sets.vps.as_deref();
+            let context = vps
+                .and_then(|vps| Some(LayerContext { vps, layer: vps.layer(layer)?, temporal_id }));
+            let Sets { sps, pps, .. } = &sets;
+            let header = SliceHeader::parse(nal_type, &data, sps, pps, previous, context.as_ref())?;
+            Ok((header, sets))
         });
-        let previous = self.current.as_ref().and_then(|c| c.last_header.as_ref());
-        let header = sets.and_then(|(sps, pps)| {
-            let header = SliceHeader::parse(nal_type, &data, &sps, &pps, previous)?;
-            Ok((header, sps, pps))
-        });
-        let (header, sps, pps) = match header {
+        let sequence =
+            if layer == 0 { &mut self.base } else { self.higher.entry(layer).or_default() };
+        let (header, sets) = match header {
             Ok(result) => result,
-            Err(_) if self.skipping && !first => return Ok(()),
+            Err(_) if sequence.skipping && !first => return Ok(()),
             Err(error) => {
                 if first {
-                    self.finish_picture();
-                    self.skipping = false;
+                    sequence.skipping = false;
+                    self.finish_before(layer);
                 }
-                self.mark_damaged();
+                self.mark_damaged(layer);
                 return Err(error);
             }
         };
@@ -358,7 +546,7 @@ impl Decoder {
         // The first slice of a picture may be lost, so other independent
         // slices can start one as well.
         let id = (nal_type, header.poc_lsb);
-        let same = self.last_started == Some(id);
+        let same = sequence.last_started == Some(id);
         let key = (BLA_W_LP..=CRA).contains(&nal_type);
         let starts = if first {
             if same && !key {
@@ -369,33 +557,57 @@ impl Decoder {
             !header.dependent && !same
         };
         if starts {
-            self.finish_picture();
-            self.skipping = !self.start_picture(nal_type, base_layer, &header, sps, pps)?;
-            if self.skipping {
+            self.finish_before(layer);
+            let started = if layer == 0 {
+                self.start_picture(nal_type, temporal_id == 0, &header, sets.sps, sets.pps)
+            } else {
+                self.start_layer_picture(nal_type, layer, temporal_id == 0, &header, sets)
+            };
+            let sequence =
+                if layer == 0 { &mut self.base } else { self.higher.entry(layer).or_default() };
+            sequence.skipping = !started?;
+            if sequence.skipping {
                 return Ok(());
             }
-            self.last_started = Some(id);
+            sequence.last_started = Some(id);
         }
-        let Some(current) = &mut self.current else {
-            return if self.skipping {
-                Ok(())
-            } else {
-                Err(Error::Invalid("slice without a picture"))
-            };
+        let skipping = match layer {
+            0 => self.base.skipping,
+            _ => self.higher.get(&layer).map_or(true, |sequence| sequence.skipping),
+        };
+        let Some(current) = self.current.as_mut().filter(|c| c.layer == layer) else {
+            return if skipping { Ok(()) } else { Err(Error::Invalid("slice without a picture")) };
         };
         if pps_id != current.pps.id {
-            self.mark_damaged();
+            self.mark_damaged(layer);
             return Err(Error::Invalid("several PPSs in one picture"));
         }
         let result = current.decode_slice(header, data);
         if result.is_err() {
-            self.mark_damaged();
+            self.mark_damaged(layer);
         }
         result
     }
 
-    fn mark_damaged(&mut self) {
-        if let Some(current) = &mut self.current {
+    /// Completes what comes before a new picture of a layer.
+    fn finish_before(&mut self, layer: u8) {
+        self.finish_picture();
+        if self.unit.pictures.last().map_or(true, |&(last, _)| layer <= last) {
+            self.finish_unit();
+        }
+    }
+
+    fn find_sets(&mut self, layer: u8, pps_id: u32) -> Result<Sets> {
+        if layer != 0 {
+            return self.find_layer_sets(layer, pps_id);
+        }
+        let pps = self.pps.get(&pps_id).ok_or(Error::Invalid("missing PPS"))?;
+        let sps = self.sps.get(&pps.sps_id).ok_or(Error::Invalid("missing SPS"))?;
+        Ok(Sets { sps: sps.clone(), pps: pps.clone(), vps: None })
+    }
+
+    fn mark_damaged(&mut self, layer: u8) {
+        if let Some(current) = self.current.as_mut().filter(|c| c.layer == layer) {
             current.condition.damaged = true;
         }
     }
@@ -404,7 +616,7 @@ impl Decoder {
     fn start_picture(
         &mut self,
         nal_type: u8,
-        base_layer: bool,
+        lowest_sub_layer: bool,
         header: &SliceHeader,
         sps: Arc<Sps>,
         pps: Arc<Pps>,
@@ -412,10 +624,10 @@ impl Decoder {
         let info = std::mem::take(&mut self.next_info);
         let key = (BLA_W_LP..=CRA).contains(&nal_type);
         let idr = nal_type == IDR_W_RADL || nal_type == IDR_N_LP;
-        let restarts = self.sequence_start || key && nal_type != CRA;
+        let restarts = self.base.start || key && nal_type != CRA;
         let recovery_distance = self.recovery_distance.take();
         let can_start = key || recovery_distance.is_some() || self.options.start_anywhere;
-        if self.sequence_start && !can_start {
+        if self.base.start && !can_start {
             return Ok(false);
         }
         if sps.width.checked_mul(sps.height).map_or(true, |n| n > self.options.max_pixels) {
@@ -423,29 +635,19 @@ impl Decoder {
         }
         let layout = CtbLayout::new(&sps, &pps)?;
         if key || restarts {
-            self.skip_leading = key && restarts;
+            self.base.skip_leading = key && restarts;
         }
-        self.sequence_start = false;
-        if self.skip_leading && (nal_type == RASL_N || nal_type == RASL_R) {
+        self.base.start = false;
+        if self.base.skip_leading && (nal_type == RASL_N || nal_type == RASL_R) {
             return Ok(false);
         }
 
-        // Picture order count (8.3.1).
-        let range = 1i32 << sps.poc_lsb_bits;
         let lsb = header.poc_lsb as i32;
-        let mut poc = lsb;
-        if !restarts {
-            let previous_lsb = self.previous_poc & (range - 1);
-            poc = self.previous_poc.wrapping_sub(previous_lsb).wrapping_add(lsb);
-            if lsb < previous_lsb && previous_lsb - lsb >= range / 2 {
-                poc = poc.wrapping_add(range);
-            } else if lsb > previous_lsb && lsb - previous_lsb > range / 2 {
-                poc = poc.wrapping_sub(range);
-            }
-        }
+        let poc = if restarts { lsb } else { self.base.count_poc(lsb, &sps) };
         let sub_layer_non_reference = nal_type < 16 && nal_type % 2 == 0;
-        if base_layer && !sub_layer_non_reference && !(RADL_N..=RASL_R).contains(&nal_type) {
-            self.previous_poc = poc;
+        let leading = (RADL_N..=RASL_R).contains(&nal_type);
+        if lowest_sub_layer && !sub_layer_non_reference && !leading {
+            self.base.previous_poc = poc;
         }
 
         let number = self.count;
@@ -469,13 +671,13 @@ impl Decoder {
         picture.hdr = self.hdr;
         picture.info = info;
         if restarts {
-            for stored in &mut self.stored {
+            for stored in &mut self.base.stored {
                 stored.marking = Marking::Unused;
             }
             // C.5.2.2: pictures still waiting are dropped if the stream says
             // so, and always at a CRA picture that starts a new sequence.
             if nal_type == CRA || header.no_output_of_prior_pics {
-                self.stored.clear();
+                self.base.stored.clear();
             } else {
                 self.output_all();
             }
@@ -483,22 +685,45 @@ impl Decoder {
         let references = if idr {
             ReferenceSet::default()
         } else {
-            self.reference_picture_set(header, &sps, poc, number)
+            self.base.reference_picture_set(header, &sps, poc, number, &self.recovery_points)
         };
         self.bump(&sps, true);
+        let picture = Arc::new(picture);
+        self.unit = Unit {
+            pictures: vec![(0, picture.clone())],
+            recovers: !key && (recovery_distance.is_some() || self.options.start_anywhere),
+            pending: None,
+        };
+        self.begin(0, number, picture, layout, references, header.pic_output, sps, pps);
+        Ok(true)
+    }
 
-        let ReferenceSet { before, after, long_term, .. } = &references;
+    /// Gets everything ready for the slices of a picture.
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        &mut self,
+        layer: u8,
+        number: u64,
+        picture: Arc<RefPicture>,
+        layout: CtbLayout,
+        references: ReferenceSet,
+        output: bool,
+        sps: Arc<Sps>,
+        pps: Arc<Pps>,
+    ) {
+        let ReferenceSet { before, after, long_term, layers, .. } = &references;
         let near = before.iter().chain(after);
-        let substitute = near.clone().min_by_key(|r| r.info.poc.abs_diff(poc));
+        let layers = layers.iter().flatten();
+        let substitute = near.clone().min_by_key(|r| r.info.poc.abs_diff(picture.poc));
         let substitute = substitute.map(|r| r.picture.clone());
+        let all = near.chain(long_term).chain(layers);
         let condition = Condition {
             damaged: false,
-            references: near.chain(long_term).map(|r| r.picture.clone()).collect(),
+            references: all.map(|r| r.picture.clone()).collect(),
             lost: references.lost,
             start: references.start,
             hash: None,
         };
-        let picture = Arc::new(picture);
         let (target, work_sps, work_pps) = (picture.clone(), sps.clone(), pps.clone());
         let start = move || Work::new(number, work_sps, work_pps, layout, target, substitute);
         let state = if self.threads > 1 {
@@ -506,7 +731,12 @@ impl Decoder {
         } else {
             State::Working(Box::new(start()))
         };
+        let sequence =
+            if layer == 0 { &mut self.base } else { self.higher.entry(layer).or_default() };
+        sequence.sps = Some(sps.clone());
+        sequence.pps = Some(pps.clone());
         self.current = Some(Current {
+            layer,
             sps,
             pps,
             picture,
@@ -515,91 +745,8 @@ impl Decoder {
             references,
             last_header: None,
             refs: None,
-            output: header.pic_output,
+            output,
         });
-        Ok(true)
-    }
-
-    /// Marks the stored pictures and collects the references of the current
-    /// one (8.3.2). For missing pictures it takes the nearest one there is, or
-    /// a grey one.
-    fn reference_picture_set(
-        &mut self,
-        header: &SliceHeader,
-        sps: &Arc<Sps>,
-        poc: i32,
-        number: u64,
-    ) -> ReferenceSet {
-        let mut set = ReferenceSet::default();
-        let mut markings = vec![Marking::Unused; self.stored.len()];
-        let mut find = |wanted: i32, mask: i32, marking: Marking| {
-            let found = self.stored.iter().position(|s| {
-                let usable = match marking {
-                    Marking::LongTerm => s.marking != Marking::Unused,
-                    _ => s.marking == Marking::ShortTerm,
-                };
-                usable && s.picture.poc & mask == wanted & mask && s.picture.matches(sps)
-            });
-            if let Some(i) = found {
-                markings[i] = marking;
-            }
-            found.map(|i| self.stored[i].picture.clone())
-        };
-        let mut grey = None;
-        let mut missing = Vec::new();
-        let mut reference = |found: Option<Arc<RefPicture>>, poc: i32, long_term: bool| {
-            let picture = found.unwrap_or_else(|| {
-                missing.push(poc);
-                let others = self.stored.iter().filter(|s| s.picture.matches(sps));
-                match others.min_by_key(|s| s.picture.poc.abs_diff(poc)) {
-                    Some(nearest) => nearest.picture.clone(),
-                    None => {
-                        grey.get_or_insert_with(|| Arc::new(RefPicture::grey(sps, poc))).clone()
-                    }
-                }
-            });
-            Reference { info: RefInfo { poc, long_term }, picture }
-        };
-
-        let range = 1i32 << sps.poc_lsb_bits;
-        for entry in &header.long_term_refs {
-            let mut wanted = entry.poc_lsb as i32;
-            let mut mask = range - 1;
-            if entry.msb_present {
-                let cycles = (entry.msb_cycle as i32).wrapping_mul(range);
-                wanted = wanted.wrapping_add(poc & !mask).wrapping_sub(cycles);
-                mask = -1;
-            }
-            let found = find(wanted, mask, Marking::LongTerm);
-            if entry.used {
-                let poc = found.as_ref().map_or(wanted, |p| p.poc);
-                set.long_term.push(reference(found, poc, true));
-            }
-        }
-        let sets = &header.short_term_refs;
-        for (entries, list) in [(&sets.before, &mut set.before), (&sets.after, &mut set.after)] {
-            for entry in entries {
-                let wanted = poc.wrapping_add(entry.delta_poc);
-                let found = find(wanted, -1, Marking::ShortTerm);
-                if entry.used {
-                    list.push(reference(found, wanted, false));
-                }
-            }
-        }
-        for (stored, marking) in self.stored.iter_mut().zip(markings) {
-            stored.marking = marking;
-        }
-        // A missing picture from before a recovery point was lost before it.
-        let points = &self.recovery_points;
-        let lost = missing.iter().map(|&missing| {
-            let after = points.iter().filter(|p| missing < p.poc).map(|p| p.number).min();
-            after.unwrap_or(number + 1).saturating_sub(1)
-        });
-        set.lost = lost.max();
-        // Once a recovery point has been reached, what was before it has no
-        // effect any more.
-        set.start = points.iter().filter(|p| p.recovered <= poc).map(|p| p.number).max();
-        set
     }
 
     /// Completes the current picture and stores it.
@@ -625,28 +772,43 @@ impl Decoder {
                 pool.run(picture.clone(), Box::new(job));
             }
         }
+        let base = current.layer == 0;
+        let sequence =
+            if base { &mut self.base } else { self.higher.entry(current.layer).or_default() };
         if current.output {
-            for stored in &mut self.stored {
+            for stored in &mut sequence.stored {
                 stored.latency += stored.wanted_for_output as u32;
             }
         }
-        self.stored.push(Stored {
+        sequence.stored.push(Stored {
+            poc: picture.poc,
             picture,
             marking: Marking::ShortTerm,
-            wanted_for_output: current.output,
+            // Pictures of higher layers come with those of the base layer.
+            wanted_for_output: current.output && base,
             latency: 0,
         });
-        self.bump(&current.sps, false);
+        if base {
+            self.unit.pending = Some(current.sps);
+        }
+    }
+
+    /// Declares the current pictures of all layers complete.
+    fn finish_unit(&mut self) {
+        self.finish_picture();
+        if let Some(sps) = std::mem::take(&mut self.unit).pending {
+            self.bump(&sps, false);
+        }
     }
 
     /// Outputs pictures until the buffer respects the limits of the stream
     /// (C.5.2.2, C.5.2.3). `make_room` is set before a picture is decoded.
     fn bump(&mut self, sps: &Sps, make_room: bool) {
         loop {
-            self.stored.retain(|s| s.wanted_for_output || s.marking != Marking::Unused);
-            let waiting = self.stored.iter().filter(|s| s.wanted_for_output);
+            self.base.stored.retain(|s| s.wanted_for_output || s.marking != Marking::Unused);
+            let waiting = self.base.stored.iter().filter(|s| s.wanted_for_output);
             let late = waiting.clone().any(|s| sps.max_latency.is_some_and(|max| s.latency >= max));
-            let full = make_room && self.stored.len() >= sps.max_dec_pic_buffering as usize;
+            let full = make_room && self.base.stored.len() >= sps.max_dec_pic_buffering as usize;
             if !(late || full || waiting.count() > sps.max_num_reorder as usize)
                 || !self.output_one()
             {
@@ -657,8 +819,8 @@ impl Decoder {
 
     /// Outputs the waiting picture with the lowest POC.
     fn output_one(&mut self) -> bool {
-        let waiting = self.stored.iter_mut().filter(|s| s.wanted_for_output);
-        let Some(next) = waiting.min_by_key(|s| s.picture.poc) else { return false };
+        let waiting = self.base.stored.iter_mut().filter(|s| s.wanted_for_output);
+        let Some(next) = waiting.min_by_key(|s| s.poc) else { return false };
         next.wanted_for_output = false;
         self.ready.push_back(next.picture.clone());
         true
@@ -666,11 +828,12 @@ impl Decoder {
 
     fn output_all(&mut self) {
         while self.output_one() {}
-        self.stored.clear();
+        self.base.stored.clear();
     }
 
-    fn suffix_sei(&mut self, data: &[u8]) -> Result<()> {
-        if let (Some(current), true) = (&mut self.current, self.options.verify_hashes) {
+    fn suffix_sei(&mut self, layer: u8, data: &[u8]) -> Result<()> {
+        let current = self.current.as_mut().filter(|c| c.layer == layer);
+        if let (Some(current), true) = (current, self.options.verify_hashes) {
             if let Some(hash) = hash::parse_sei(data, current.sps.chroma.planes())? {
                 // A second hash belongs to a picture that got lost.
                 current.condition.hash.get_or_insert(hash);
@@ -704,10 +867,14 @@ impl Current {
         if header.slice_type == SliceType::I {
             return Ok(refs);
         }
-        let ReferenceSet { before, after, long_term, .. } = &self.references;
+        let ReferenceSet { before, after, long_term, layers: [low, high], .. } = &self.references;
         let mut no_backward = true;
         for (l, list) in refs.iter_mut().enumerate() {
-            let sets = if l == 0 { [before, after, long_term] } else { [after, before, long_term] };
+            let sets = if l == 0 {
+                [before, low, after, long_term, high]
+            } else {
+                [after, high, before, long_term, low]
+            };
             let candidates: Vec<&Reference> = sets.into_iter().flatten().collect();
             if candidates.is_empty() {
                 return Err(Error::Invalid("number of reference pictures"));
@@ -726,5 +893,183 @@ impl Current {
         }
         header.no_backward_refs = no_backward;
         Ok(refs)
+    }
+}
+
+/// Layers above the base layer (H.265 annex F).
+impl Decoder {
+    fn push_layer_nal(
+        &mut self,
+        nal_type: u8,
+        layer: u8,
+        temporal_id: u32,
+        payload: &[u8],
+    ) -> Result<()> {
+        match nal_type {
+            0..=9 | BLA_W_LP..=CRA => {
+                self.slice_segment(nal_type, layer, temporal_id, bits::unescape(payload))
+            }
+            33 | 34 => {
+                self.keep_raw_set(nal_type, layer, payload);
+                Ok(())
+            }
+            36 => {
+                self.finish_picture();
+                self.higher.remove(&layer);
+                Ok(())
+            }
+            39 => {
+                self.layer_info.update(&bits::unescape(payload), layer);
+                Ok(())
+            }
+            40 => self.suffix_sei(layer, &bits::unescape(payload)),
+            _ => Ok(()),
+        }
+    }
+
+    fn video_parameter_set(&mut self, data: &[u8]) -> Result<()> {
+        let id = data.first().ok_or(Error::Truncated)? >> 4;
+        self.vps.remove(&(id as u32));
+        if let Some(vps) = Vps::parse(data)? {
+            self.vps.insert(id as u32, Arc::new(vps));
+        }
+        Ok(())
+    }
+
+    fn keep_raw_set(&mut self, nal_type: u8, layer: u8, payload: &[u8]) {
+        let data = bits::unescape(payload);
+        let id = match nal_type {
+            33 if layer == 0 => Sps::peek_id(&data),
+            33 => Sps::peek_layer_id(&data),
+            34 => Pps::peek_id(&data),
+            _ => return,
+        };
+        if let Ok(id) = id {
+            self.raw_count += 1;
+            self.raw_sets.insert((nal_type, id, layer), (self.raw_count, data));
+        }
+    }
+
+    /// Finds the parameter sets for a slice of a higher layer. They can belong
+    /// to a layer below it, and the latest ones count.
+    fn find_layer_sets(&self, layer: u8, pps_id: u32) -> Result<Sets> {
+        let mut vps = None;
+        let mut info: Option<LayerInfo> = None;
+        let find = |kind: u8, id: u32, usable: &dyn Fn(u8) -> bool| {
+            let sets = self.raw_sets.range((kind, id, 0)..=(kind, id, layer));
+            sets.filter(|(key, _)| usable(key.2)).max_by_key(|(_, set)| set.0)
+        };
+        let (_, (_, pps)) = find(34, pps_id, &|_| true).ok_or(Error::Invalid("missing PPS"))?;
+        let mut pps = Pps::parse(pps)?;
+        let (key, (_, data)) =
+            find(33, pps.sps_id, &|_| true).ok_or(Error::Invalid("missing SPS"))?;
+        if let Some(found) = self.vps.get(&(data[0] as u32 >> 4)) {
+            info = found.layer(layer).cloned();
+            vps = Some(found.clone());
+        }
+        let (Some(vps), Some(info)) = (vps, info) else {
+            return Err(Error::Invalid("missing VPS"));
+        };
+        let mut sps = Sps::parse_layer(data, key.2, Some((&vps, &info)))?;
+        let other = |layer: u8| match layer {
+            0 => Ok(&self.base),
+            _ => self.higher.get(&layer).ok_or(Error::Invalid("scaling list layer")),
+        };
+        if let Some(layer) = sps.scaling_layer {
+            sps.scaling = other(layer)?.sps.as_ref().and_then(|sps| sps.scaling.clone());
+        }
+        if let Some(layer) = pps.scaling_layer {
+            pps.scaling = other(layer)?.pps.as_ref().and_then(|pps| pps.scaling.clone());
+        }
+        Ok(Sets { sps: Arc::new(sps), pps: Arc::new(pps), vps: Some(vps) })
+    }
+
+    /// Prepares for a new picture of a higher layer. Returns false if it has
+    /// to be skipped.
+    fn start_layer_picture(
+        &mut self,
+        nal_type: u8,
+        layer: u8,
+        lowest_sub_layer: bool,
+        header: &SliceHeader,
+        sets: Sets,
+    ) -> Result<bool> {
+        let Sets { sps, pps, vps } = sets;
+        let vps = vps.ok_or(Error::Invalid("missing VPS"))?;
+        let info = vps.layer(layer).ok_or(Error::Invalid("missing VPS"))?;
+        // Pictures of higher layers are shown together with the base layer.
+        let Some((0, base)) = self.unit.pictures.first() else { return Ok(false) };
+        let base = base.clone();
+        let sequence = self.higher.entry(layer).or_default();
+        let key = (BLA_W_LP..=CRA).contains(&nal_type);
+        let idr = nal_type == IDR_W_RADL || nal_type == IDR_N_LP;
+        let restarts = sequence.start || key && nal_type != CRA;
+        if sequence.start && !key && !self.unit.recovers {
+            return Ok(false);
+        }
+        if sps.width.checked_mul(sps.height).map_or(true, |n| n > self.options.max_pixels) {
+            return Err(Error::TooLarge);
+        }
+        let layout = CtbLayout::new(&sps, &pps)?;
+        if key || restarts {
+            sequence.skip_leading = key && restarts;
+        }
+        if sequence.skip_leading && (nal_type == RASL_N || nal_type == RASL_R) {
+            return Ok(false);
+        }
+
+        let lsb = header.poc_lsb as i32;
+        let poc = if restarts { lsb } else { sequence.count_poc(lsb, &sps) };
+        let sub_layer_non_reference = nal_type < 16 && nal_type % 2 == 0;
+        let leading = (RADL_N..=RASL_R).contains(&nal_type);
+        if lowest_sub_layer && !sub_layer_non_reference && !leading && !header.discardable {
+            sequence.previous_poc = poc;
+        }
+        let number = self.count;
+        self.count += 1;
+        if restarts {
+            sequence.stored.clear();
+        }
+        let mut references = if idr {
+            ReferenceSet::default()
+        } else {
+            sequence.reference_picture_set(header, &sps, poc, number, &self.recovery_points)
+        };
+        sequence.stored.retain(|s| s.marking != Marking::Unused);
+        for &other in &header.reference_layers {
+            let found = self.unit.pictures.iter().find(|(layer, _)| *layer == other);
+            let Some((_, picture)) = found else {
+                return Err(Error::Invalid("missing reference layer"));
+            };
+            if !picture.matches(&sps) || pps.maps_layers {
+                return Err(Error::Unsupported("prediction from a layer of a different size"));
+            }
+            let view = |id: u8| vps.layer(id).map_or(0, |layer| layer.view_id);
+            let (own, first, other_view) = (info.view_id, view(0), view(other));
+            let low = own <= first && own <= other_view || own >= first && own >= other_view;
+            let reference = RefInfo { poc, long_term: true, layer: other };
+            let picture = picture.clone();
+            references.layers[!low as usize].push(Reference { picture, info: reference });
+        }
+        sequence.start = false;
+
+        let mut picture = RefPicture::new(&sps, poc);
+        picture.timestamp = base.timestamp;
+        picture.key = key;
+        picture.hdr = base.hdr;
+        let picture = Arc::new(picture);
+        for (picture, view) in [(&base, vps.layers[0].view_id), (&picture, info.view_id)] {
+            if let Some(eye) = self.layer_info.eye(view).filter(|_| vps.has_views()) {
+                let _ = picture.eye.set(eye);
+            }
+        }
+        if header.pic_output {
+            let kind = self.layer_info.kind(info, sps.bit_depth_luma);
+            let companion = Companion { layer, kind, view: info.view_id, picture: picture.clone() };
+            base.add_companion(companion);
+        }
+        self.unit.pictures.push((layer, picture.clone()));
+        self.begin(layer, number, picture, layout, references, false, sps, pps);
+        Ok(true)
     }
 }
