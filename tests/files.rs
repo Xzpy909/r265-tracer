@@ -227,7 +227,7 @@ fn packets_work_with_a_decoder() {
 fn wrong_files_are_refused() {
     let error = |data: Vec<u8>| open(data).err().unwrap();
     assert_eq!(error(Vec::new()), Error::Truncated);
-    assert_eq!(error(vec![1; 100]), Error::Unsupported("file format"));
+    assert_eq!(error(vec![1; 100]), Error::UnknownFormat);
     let mut data = file("clip.mp4");
     let codec = data.windows(4).position(|w| w == b"hev1" || w == b"hvc1").unwrap();
     data[codec..codec + 4].copy_from_slice(b"avc1");

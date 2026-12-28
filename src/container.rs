@@ -219,7 +219,8 @@ pub struct Container<R> {
 }
 
 impl<R: Read + Seek> Container<R> {
-    /// Opens a file. The format is recognized by its contents.
+    /// Opens a file. The format is recognized by its contents; if it is none
+    /// of those above, the error is [`Error::UnknownFormat`].
     pub fn open(reader: R) -> Result<Container<R>> {
         let mut src = Source::new(reader)?;
         let start = src.array()?;
@@ -238,7 +239,7 @@ impl<R: Read + Seek> Container<R> {
             (Format::Flv(flv), track)
         } else {
             let start = src.bytes(src.left().min(1024))?;
-            let layout = ts::detect(&start).ok_or(Error::Unsupported("file format"))?;
+            let layout = ts::detect(&start).ok_or(Error::UnknownFormat)?;
             let (ts, track) = ts::open(&mut src, layout)?;
             (Format::Ts(ts), track)
         };
