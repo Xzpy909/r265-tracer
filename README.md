@@ -135,3 +135,6 @@ rights to patents of third parties.
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
+
+[NOTICE](NOTICE) has the copyright and credits the sources and programs that
+this project relies on.
