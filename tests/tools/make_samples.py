@@ -1,10 +1,12 @@
 """Creates the files in tests/data.
 
 Usage: make_samples.py <directory with stress streams> <directory with HM>
+       <directory with HTM>
 
 Needs ffmpeg with libx265, libde265-dec265, MP4Box (GPAC) and the programs
 TAppEncoderStatic and TAppDecoderStatic of HM, the reference software (ITU-T
-H.265.2). The pictures are synthetic
+H.265.2), as well as TAppEncoderStatic of HTM, built with HEVC_EXT=1. FFmpeg
+must be recent enough for the alpha channel in H.265 (FFmpeg 9 is). The pictures are synthetic
 (ffmpeg's test sources). Expected results come from other decoders, never from
 r265-tracer: checksums.txt holds the number of frames and the FNV-1a hash of
 all their planes. Streams from x265 are decoded with FFmpeg and also carry an
@@ -140,6 +142,63 @@ def write_cross_depth(hm):
     return output.read_bytes()
 
 
+def write_alpha():
+    """Writes a stream with an alpha layer. Returns the alpha samples."""
+    path = DATA / "alpha.hevc"
+    alpha = "format=yuva420p,geq=lum='p(X,Y)':a='clip(255-4*abs(X-20-8*N),0,255)'"
+    # FFmpeg cannot read the raw stream back unless it has been in a file.
+    file = pathlib.Path("/tmp/alpha.mp4")
+    run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=128x96:r=25",
+        "-frames:v", "6", "-vf", alpha, "-c:v", "libx265", "-x265-params",
+        X265_COMMON + "keyint=4:bframes=2", file)  # fmt: skip
+    path.write_bytes(run("ffmpeg", "-v", "error", "-i", file, "-c", "copy", "-f", "hevc", "-"))
+    # The alpha plane is the last one of each picture.
+    output, size = decode_ffmpeg(path, "-pix_fmt", "yuva420p"), 128 * 96
+    return b"".join(output[i - size:i] for i in range(size * 5 // 2, len(output) + 1, size * 5 // 2))
+
+
+SEI = """PayloadType : 176
+ApplicableLayerIds : 0
+ApplicablePocs :
+ApplicableTids : 0
+ApplicableVclNaluTypes : 19
+SeiNaluId : 0
+PositionInSeiNalu : 0
+ModifyByEncoder : 0
+PrecRefDisplayWidth : 2
+RefViewingDistanceFlag : 0
+NumRefDisplaysMinus1 : 0
+LeftViewId : 1
+RightViewId : 0
+ExponentRefDisplayWidth : 36
+MantissaRefDisplayWidth : 68
+AdditionalShiftPresentFlag : 0
+ThreeDimensionalReferenceDisplaysExtensionFlag : 0
+"""
+
+
+def write_stereo(htm):
+    """Writes a stream with two views and an MP4 file with it. Returns the
+    second view from the encoder.
+    """
+    work = pathlib.Path("/tmp")
+    for i in range(2):
+        run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=192x144:r=25",
+            "-frames:v", "6", "-vf", f"crop=128:96:{20 + 4 * i}:20,format=yuv420p",
+            "-f", "rawvideo", work / f"in{i}.yuv")  # fmt: skip
+    config = (htm / "cfg/MV-HEVC/baseCfg_2view.cfg").read_text().replace("\r", "")
+    (work / "stereo.cfg").write_text(config)
+    (work / "sei.cfg").write_text(SEI)
+    path = DATA / "stereo.hevc"
+    run(htm / "bin/TAppEncoderStatic", "-c", work / "stereo.cfg", "-b", path,
+        f"--InputFile_0={work}/in0.yuv", f"--InputFile_1={work}/in1.yuv",
+        f"--ReconFile_0={work}/out0.yuv", f"--ReconFile_1={work}/out1.yuv",
+        f"--SeiCfgFileName_0={work}/sei.cfg", "-wdt", "128", "-hgt", "96", "-fr", "25", "-f", "6",
+        "--QP=32", "--IntraPeriod=8", "--SEIDecodedPictureHash=1")  # fmt: skip
+    run("MP4Box", "-add", f"{path}:fps=25", "-new", DATA / "clip_stereo.mp4")
+    return (work / "out1.yuv").read_bytes()
+
+
 def write_files():
     """Writes the clip. A cut one starts at a picture that is no key frame."""
     clip = DATA / "clip.mp4"
@@ -165,9 +224,9 @@ def write_files():
     run(*start, "-ss", "0.5", "-i", clip, "-c", "copy", *exact, DATA / "clip_cut.mp4")
 
 
-def decode_ffmpeg(path):
-    return run("ffmpeg", "-v", "error", "-i", path, "-fps_mode", "passthrough",
-               "-f", "rawvideo", "-")  # fmt: skip
+def decode_ffmpeg(path, *arguments):
+    return run("ffmpeg", "-v", "error", "-f", "hevc", "-i", path, *arguments,
+               "-fps_mode", "passthrough", "-f", "rawvideo", "-")  # fmt: skip
 
 
 def decode_libde265(path):
@@ -200,6 +259,12 @@ def main():
 
     add(write_overshoot(), check=False)
     lines.append(f"cross_depth 3 {fnv(write_cross_depth(pathlib.Path(sys.argv[2]))):016x}\n")
+    layers = [("alpha", write_alpha()), ("stereo", write_stereo(pathlib.Path(sys.argv[3])))]
+    (DATA / "layers.txt").write_text(
+        "".join(f"{name} 1 6 {fnv(output):016x}\n" for name, output in layers))  # fmt: skip
+    for name, _ in layers:
+        output = decode_ffmpeg(DATA / f"{name}.hevc", "-pix_fmt", "yuv420p")
+        lines.append(f"{name} 6 {fnv(output):016x}\n")
     for name, arguments in X265.items():
         path = DATA / f"{name}.hevc"
         path.write_bytes(encode(*arguments))

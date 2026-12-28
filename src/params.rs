@@ -2,7 +2,9 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
+use crate::layers::{LayerInfo, RepFormat, Vps};
 use crate::{ChromaFormat, ColorInfo};
+use std::sync::Arc;
 
 /// Scaling factors, one byte per coefficient in raster order.
 pub(crate) struct ScalingList {
@@ -121,6 +123,11 @@ fn expand_scaling_lists(lists: &RawLists) -> ScalingList {
     }
 }
 
+/// Length of a fixed-length code for values below `count`.
+pub(crate) fn index_bits(count: usize) -> u32 {
+    count.next_power_of_two().trailing_zeros()
+}
+
 /// Largest supported number of bits per sample.
 const MAX_BIT_DEPTH: u32 = 12;
 
@@ -210,7 +217,9 @@ pub(crate) struct Sps {
     pub max_transform_depth_inter: u32,
     pub max_transform_depth_intra: u32,
     pub amp: bool,
-    pub scaling: Option<ScalingList>,
+    pub scaling: Option<Arc<ScalingList>>,
+    /// The scaling lists are those of this other layer.
+    pub scaling_layer: Option<u8>,
     pub sao: bool,
     pub pcm: Option<Pcm>,
     pub short_term_ref_sets: Vec<RefPicSet>,
@@ -274,49 +283,72 @@ impl Sps {
             return Err(Error::Invalid("sub-layer count"));
         }
         r.skip(1)?;
-        skip_profile_tier_level(r, max_sub_layers)?;
+        skip_profile_tier_level(r, true, max_sub_layers)?;
         Ok((max_sub_layers, r.ue_max(15, "SPS id")?))
+    }
+
+    /// Whether a set of a higher layer has the short form, which leaves much
+    /// to the VPS (MultiLayerExtSpsFlag).
+    fn is_short(data: &[u8]) -> bool {
+        data.first().is_some_and(|byte| byte >> 1 & 7 == 7)
+    }
+
+    /// Like [`Sps::peek_id`] for a set of a higher layer.
+    pub fn peek_layer_id(data: &[u8]) -> Result<u32> {
+        if Self::is_short(data) {
+            let r = &mut BitReader::new(data);
+            r.skip(7)?;
+            return r.ue_max(15, "SPS id");
+        }
+        Self::peek_id(data)
     }
 
     /// `data` is the unescaped NAL unit without its two header bytes.
     pub fn parse(data: &[u8]) -> Result<Sps> {
+        Self::parse_layer(data, 0, None)
+    }
+
+    /// Reads a set for a layer. `nal_layer` is the layer that the NAL unit
+    /// belongs to, which can be a lower one.
+    pub fn parse_layer(
+        data: &[u8],
+        nal_layer: u8,
+        layer: Option<(&Vps, &LayerInfo)>,
+    ) -> Result<Sps> {
         let r = &mut BitReader::new(data);
-        let (max_sub_layers, id) = Self::parse_start(r)?;
-        let chroma = match r.ue()? {
-            0 => ChromaFormat::Monochrome,
-            1 => ChromaFormat::Yuv420,
-            2 => ChromaFormat::Yuv422,
-            3 => {
-                if r.flag()? {
-                    return Err(Error::Unsupported("separate colour planes"));
-                }
-                ChromaFormat::Yuv444
-            }
-            _ => return Err(Error::Invalid("chroma format")),
+        let short = nal_layer != 0 && Self::is_short(data);
+        let (max_sub_layers, id) = if short {
+            r.skip(7)?;
+            (7, r.ue_max(15, "SPS id")?)
+        } else {
+            Self::parse_start(r)?
         };
-        let width = r.ue_max(1 << 16, "picture width")? as usize;
-        let height = r.ue_max(1 << 16, "picture height")? as usize;
-        let mut window = [0; 4];
-        if r.flag()? {
-            let (sx, sy) = chroma.subsampling();
-            for (offset, unit) in window.iter_mut().zip([sx, sx, sy, sy]) {
-                *offset = r.ue_max(1 << 16, "conformance window")? as usize * unit;
-            }
-            if window[0] + window[1] >= width || window[2] + window[3] >= height {
-                return Err(Error::Invalid("conformance window"));
-            }
+        // Layers that depend on others take the format from the VPS.
+        let layer = layer.filter(|(_, layer)| short || !layer.references.is_empty());
+        let mut format = layer.map(|(_, layer)| layer.rep_format);
+        if short && r.flag()? {
+            format = Some(r.bits(8)? as usize);
         }
-        let bit_depth_luma = r.ue_max(8, "luma bit depth")? + 8;
-        let bit_depth_chroma = r.ue_max(8, "chroma bit depth")? + 8;
+        let own = if short { None } else { Some(parse_format(r)?) };
+        let RepFormat { width, height, chroma, bit_depth_luma, bit_depth_chroma, window } =
+            match (layer, format) {
+                (Some((vps, _)), Some(index)) => vps.rep_formats.get(index).copied(),
+                _ => own,
+            }
+            .ok_or(Error::Invalid("picture format"))?;
         if bit_depth_luma.max(bit_depth_chroma) > MAX_BIT_DEPTH {
             return Err(Error::Unsupported("more than 12 bits per sample"));
         }
         let poc_lsb_bits = r.ue_max(12, "POC length")? + 4;
-        let all_layers = r.flag()?;
         let mut max_dec_pic_buffering = 1;
         let mut max_num_reorder = 0;
         let mut max_latency = None;
-        for _ in 0..if all_layers { max_sub_layers } else { 1 } {
+        let limits = match short {
+            true => 0,
+            false if r.flag()? => max_sub_layers,
+            false => 1,
+        };
+        for _ in 0..limits {
             max_dec_pic_buffering = r.ue_max(15, "picture buffer size")? + 1;
             max_num_reorder = r.ue_max(15, "reorder depth")?;
             // Too small a buffer is an error of the encoder, but a harmless one.
@@ -340,12 +372,16 @@ impl Sps {
         let max_depth = ctb_log2 - min_tb_log2;
         let max_transform_depth_inter = r.ue_max(max_depth, "transform hierarchy depth")?;
         let max_transform_depth_intra = r.ue_max(max_depth, "transform hierarchy depth")?;
-        let scaling = if r.flag()? {
-            let lists = if r.flag()? { parse_scaling_lists(r)? } else { default_lists() };
-            Some(expand_scaling_lists(&lists))
-        } else {
-            None
-        };
+        let mut scaling = None;
+        let mut scaling_layer = None;
+        if r.flag()? {
+            if short && r.flag()? {
+                scaling_layer = Some(r.bits(6)? as u8);
+            } else {
+                let lists = if r.flag()? { parse_scaling_lists(r)? } else { default_lists() };
+                scaling = Some(Arc::new(expand_scaling_lists(&lists)));
+            }
+        }
         let amp = r.flag()?;
         let sao = r.flag()?;
         let pcm = if r.flag()? {
@@ -391,6 +427,9 @@ impl Sps {
             if other_extensions & 0b001_0000 != 0 {
                 return Err(Error::Unsupported("screen content coding"));
             }
+            if nal_layer != 0 && other_extensions & 0b010_0000 != 0 {
+                return Err(Error::Unsupported("3D-HEVC"));
+            }
         }
         Ok(Sps {
             id,
@@ -413,6 +452,7 @@ impl Sps {
             max_transform_depth_intra,
             amp,
             scaling,
+            scaling_layer,
             sao,
             pcm,
             short_term_ref_sets,
@@ -425,9 +465,49 @@ impl Sps {
     }
 }
 
-/// profile_tier_level(1, max_sub_layers - 1)
-fn skip_profile_tier_level(r: &mut BitReader, max_sub_layers: u32) -> Result<()> {
-    r.skip(88 + 8)?;
+/// Reads the size and the sample format of the pictures in an SPS.
+fn parse_format(r: &mut BitReader) -> Result<RepFormat> {
+    let chroma = match r.ue()? {
+        0 => ChromaFormat::Monochrome,
+        1 => ChromaFormat::Yuv420,
+        2 => ChromaFormat::Yuv422,
+        3 if r.flag()? => return Err(Error::Unsupported("separate colour planes")),
+        3 => ChromaFormat::Yuv444,
+        _ => return Err(Error::Invalid("chroma format")),
+    };
+    let width = r.ue_max(1 << 16, "picture width")? as usize;
+    let height = r.ue_max(1 << 16, "picture height")? as usize;
+    let window = if r.flag()? { parse_window(r, chroma, width, height)? } else { [0; 4] };
+    let bit_depth_luma = r.ue_max(8, "luma bit depth")? + 8;
+    let bit_depth_chroma = r.ue_max(8, "chroma bit depth")? + 8;
+    Ok(RepFormat { width, height, chroma, bit_depth_luma, bit_depth_chroma, window })
+}
+
+/// Reads a conformance window, in luma samples.
+pub(crate) fn parse_window(
+    r: &mut BitReader,
+    chroma: ChromaFormat,
+    width: usize,
+    height: usize,
+) -> Result<[usize; 4]> {
+    let mut window = [0; 4];
+    let (sx, sy) = chroma.subsampling();
+    for (offset, unit) in window.iter_mut().zip([sx, sx, sy, sy]) {
+        *offset = r.ue_max(1 << 16, "conformance window")? as usize * unit;
+    }
+    if window[0] + window[1] >= width || window[2] + window[3] >= height {
+        return Err(Error::Invalid("conformance window"));
+    }
+    Ok(window)
+}
+
+/// profile_tier_level(profile_present, max_sub_layers - 1)
+pub(crate) fn skip_profile_tier_level(
+    r: &mut BitReader,
+    profile_present: bool,
+    max_sub_layers: u32,
+) -> Result<()> {
+    r.skip(if profile_present { 88 } else { 0 } + 8)?;
     let mut present = [(false, false); 8];
     let count = max_sub_layers as usize - 1;
     for p in &mut present[..count] {
@@ -541,7 +621,7 @@ fn parse_vui(r: &mut BitReader, max_sub_layers: u32) -> Result<Vui> {
             r.ue()?;
         }
         if r.flag()? {
-            skip_hrd(r, max_sub_layers)?;
+            skip_hrd(r, true, &mut HrdFlags::default(), max_sub_layers)?;
         }
     }
     if r.flag()? {
@@ -553,22 +633,37 @@ fn parse_vui(r: &mut BitReader, max_sub_layers: u32) -> Result<Vui> {
     Ok(vui)
 }
 
-/// hrd_parameters(1, max_sub_layers - 1) (E.2.2)
-fn skip_hrd(r: &mut BitReader, max_sub_layers: u32) -> Result<()> {
-    let nal = r.flag()?;
-    let vcl = r.flag()?;
-    let mut sub_pic = false;
-    if nal || vcl {
-        sub_pic = r.flag()?;
-        if sub_pic {
-            r.skip(19)?;
+/// Parts of hrd_parameters() that several of them can share.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HrdFlags {
+    nal: bool,
+    vcl: bool,
+    sub_pic: bool,
+}
+
+/// hrd_parameters(common, max_sub_layers - 1) (E.2.2). Without `common`, the
+/// flags of the previous one apply.
+pub(crate) fn skip_hrd(
+    r: &mut BitReader,
+    common: bool,
+    flags: &mut HrdFlags,
+    max_sub_layers: u32,
+) -> Result<()> {
+    if common {
+        *flags = HrdFlags { nal: r.flag()?, vcl: r.flag()?, sub_pic: false };
+        if flags.nal || flags.vcl {
+            flags.sub_pic = r.flag()?;
+            if flags.sub_pic {
+                r.skip(19)?;
+            }
+            r.skip(8)?;
+            if flags.sub_pic {
+                r.skip(4)?;
+            }
+            r.skip(15)?;
         }
-        r.skip(8)?;
-        if sub_pic {
-            r.skip(4)?;
-        }
-        r.skip(15)?;
     }
+    let HrdFlags { nal, vcl, sub_pic } = *flags;
     for _ in 0..max_sub_layers {
         let fixed_general = r.flag()?;
         let fixed_in_cvs = fixed_general || r.flag()?;
@@ -641,6 +736,24 @@ impl PpsTools {
     }
 }
 
+/// pps_multilayer_extension() (F.7.3.2.3.4)
+#[derive(Default)]
+struct PpsLayers {
+    poc_reset_info: bool,
+    scaling_layer: Option<u8>,
+    maps_layers: bool,
+}
+
+impl PpsLayers {
+    fn parse(r: &mut BitReader) -> Result<PpsLayers> {
+        let poc_reset_info = r.flag()?;
+        let scaling_layer = if r.flag()? { Some(r.bits(6)? as u8) } else { None };
+        // The rest of the extension is only read as far as this.
+        let maps_layers = r.ue()? > 0 || r.flag()?;
+        Ok(PpsLayers { poc_reset_info, scaling_layer, maps_layers })
+    }
+}
+
 pub(crate) struct Pps {
     pub id: u32,
     pub sps_id: u32,
@@ -672,7 +785,13 @@ pub(crate) struct Pps {
     pub deblocking_disabled: bool,
     pub beta_offset: i32,
     pub tc_offset: i32,
-    pub scaling: Option<ScalingList>,
+    pub scaling: Option<Arc<ScalingList>>,
+    /// The scaling lists are those of this other layer.
+    pub scaling_layer: Option<u8>,
+    /// Slice headers can reset the POC.
+    pub poc_reset_info: bool,
+    /// Lower layers need to be converted before they can be referred to.
+    pub maps_layers: bool,
     pub slice_header_extension: bool,
     pub tools: PpsTools,
 }
@@ -736,8 +855,11 @@ impl Pps {
                 tc_offset = 2 * r.se_range(-6, 6, "deblocking offset")?;
             }
         }
-        let scaling =
-            if r.flag()? { Some(expand_scaling_lists(&parse_scaling_lists(r)?)) } else { None };
+        let scaling = if r.flag()? {
+            Some(Arc::new(expand_scaling_lists(&parse_scaling_lists(r)?)))
+        } else {
+            None
+        };
         let lists_modification = r.flag()?;
         let parallel_merge_log2 = r.ue_max(4, "parallel merge level")? + 2;
         let slice_header_extension = r.flag()?;
@@ -747,11 +869,16 @@ impl Pps {
             chroma_qp_offsets: None,
             sao_shift: [0; 2],
         };
+        let mut layers = PpsLayers::default();
         if r.flag()? {
             let range_extension = r.flag()?;
             let other_extensions = r.bits(7)?;
             if range_extension {
                 tools = PpsTools::parse(r, transform_skip)?;
+            }
+            if other_extensions & 0b100_0000 != 0 {
+                // Without higher layers, it does not matter if this is damaged.
+                layers = PpsLayers::parse(r).unwrap_or_default();
             }
             if other_extensions & 0b001_0000 != 0 {
                 return Err(Error::Unsupported("screen content coding"));
@@ -787,6 +914,9 @@ impl Pps {
             beta_offset,
             tc_offset,
             scaling,
+            scaling_layer: layers.scaling_layer,
+            poc_reset_info: layers.poc_reset_info,
+            maps_layers: layers.maps_layers,
             slice_header_extension,
             tools,
         })

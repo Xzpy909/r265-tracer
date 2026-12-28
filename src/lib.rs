@@ -35,6 +35,7 @@ mod error;
 mod hash;
 mod inter;
 mod intra;
+mod layers;
 mod mkv;
 mod motion;
 mod mp4;
@@ -71,6 +72,11 @@ pub struct Options {
     /// Compare pictures with the hashes in the stream, if it has any. The
     /// result is in [`Frame::hash`]. Off by default because it takes time.
     pub verify_hashes: bool,
+    /// Decode all layers of the stream, not only the base layer: transparency,
+    /// the second view of stereo video and so on. They are in
+    /// [`Frame::layers`]. Off by default because it takes time, and streams
+    /// with several layers are also meant to be shown without them.
+    pub layers: bool,
     /// Start at any picture instead of waiting for a key frame or a recovery
     /// point. The first pictures then look wrong and are marked as damaged.
     /// Off by default.
@@ -88,7 +94,13 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_pixels: 1 << 26, verify_hashes: false, start_anywhere: false, threads: 1 }
+        Options {
+            max_pixels: 1 << 26,
+            verify_hashes: false,
+            layers: false,
+            start_anywhere: false,
+            threads: 1,
+        }
     }
 }
 
@@ -273,4 +285,61 @@ pub struct Frame {
     pub pixel_aspect: Option<(u32, u32)>,
     /// Whether the picture is a frame or a field.
     pub scan: Scan,
+    /// Eye that the picture is for, if this is stereo video and the stream
+    /// says so.
+    pub eye: Option<Eye>,
+    /// Pictures of other layers for the same time, if [`Options::layers`] is
+    /// on. The layers of these frames are empty.
+    pub layers: Vec<Layer>,
+}
+
+/// One of the two eyes in stereo video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum Eye {
+    Left,
+    Right,
+}
+
+/// A picture that belongs to a [`Frame`], from another layer of the stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Layer {
+    /// Number of the layer in the stream (`nuh_layer_id`), from 1 on.
+    pub id: u8,
+    /// What the picture is for.
+    pub kind: LayerKind,
+    /// Number of the camera position (`ViewId`), if there are several.
+    pub view: u32,
+    /// The picture. Its size and format can differ from the main picture.
+    pub frame: Frame,
+}
+
+/// What the pictures of a layer are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LayerKind {
+    /// Transparency, in the luma plane.
+    Alpha(AlphaInfo),
+    /// The same scene from another position, such as for the other eye.
+    View,
+    /// Distance from the camera, in the luma plane.
+    Depth,
+    /// A better version of the main picture.
+    Enhancement,
+    /// Something that H.265 does not define.
+    Other,
+}
+
+/// How to use the samples of an alpha layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AlphaInfo {
+    /// Whether the main picture has already been multiplied by the alpha
+    /// values, so that it is black where it is transparent.
+    pub premultiplied: Option<bool>,
+    /// Sample value that means transparent, normally 0.
+    pub transparent: u32,
+    /// Sample value that means opaque, normally the highest one.
+    pub opaque: u32,
 }

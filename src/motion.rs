@@ -299,11 +299,12 @@ pub(crate) fn discontinuous(
     (b, b_slice): (&Motion, &SliceHeader),
 ) -> bool {
     let vectors = |m: &Motion, slice: &SliceHeader| {
-        let mut out = [(0, Mv::default()); 2];
+        let mut out = [((0, 0), Mv::default()); 2];
         let mut n = 0;
         for l in 0..2 {
             if m.uses(l) {
-                out[n] = (slice.refs[l][m.ref_idx[l] as usize].poc, m.mv[l]);
+                let picture = &slice.refs[l][m.ref_idx[l] as usize];
+                out[n] = ((picture.poc, picture.layer), m.mv[l]);
                 n += 1;
             }
         }

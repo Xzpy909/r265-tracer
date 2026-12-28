@@ -2,7 +2,8 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
-use crate::params::{parse_ref_pic_set, LongTermCandidate, Pps, RefPicSet, Sps};
+use crate::layers::{LayerInfo, Vps};
+use crate::params::{index_bits, parse_ref_pic_set, LongTermCandidate, Pps, RefPicSet, Sps};
 
 /// Largest number of entries in a reference picture list.
 pub(crate) const MAX_REFS: usize = 16;
@@ -39,6 +40,28 @@ pub(crate) struct Weights {
 pub(crate) struct RefInfo {
     pub poc: i32,
     pub long_term: bool,
+    /// Layer that the picture belongs to.
+    pub layer: u8,
+}
+
+/// What the header of a slice in a higher layer depends on.
+pub(crate) struct LayerContext<'a> {
+    pub vps: &'a Vps,
+    pub layer: &'a LayerInfo,
+    pub temporal_id: u32,
+}
+
+/// How a picture changes the counting of the POC in a higher layer (F.7.4.7.1).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PocReset {
+    /// poc_reset_idc
+    pub kind: u32,
+    /// poc_reset_period_id
+    pub period: Option<u32>,
+    pub full: bool,
+    pub lsb: u32,
+    /// poc_msb_cycle_val
+    pub msb_cycle: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -54,6 +77,11 @@ pub(crate) struct SliceHeader {
     pub poc_lsb: u32,
     pub short_term_refs: RefPicSet,
     pub long_term_refs: Vec<LongTermRef>,
+    /// Layers whose pictures of the same time can be referred to.
+    pub reference_layers: Vec<u8>,
+    pub poc_reset: PocReset,
+    /// No other picture refers to this one (discardable_flag).
+    pub discardable: bool,
     pub temporal_mvp: bool,
     /// Number of entries in the two reference picture lists, 0 if unused.
     pub num_refs: [usize; 2],
@@ -92,11 +120,6 @@ pub(crate) fn peek_pps_id(nal_type: u8, data: &[u8]) -> Result<(bool, u32)> {
         r.skip(1)?;
     }
     Ok((first, r.ue_max(63, "PPS id")?))
-}
-
-/// Length of a fixed-length code for values below `count`.
-fn index_bits(count: usize) -> u32 {
-    count.next_power_of_two().trailing_zeros()
 }
 
 fn parse_long_term_refs(
@@ -181,6 +204,74 @@ fn parse_weights(r: &mut BitReader, sps: &Sps, num_refs: [usize; 2]) -> Result<W
     Ok(weights)
 }
 
+/// Reads which lower layers the picture refers to.
+fn parse_reference_layers(r: &mut BitReader, context: &LayerContext) -> Result<Vec<u8>> {
+    let LayerContext { vps, layer, temporal_id } = *context;
+    let all = &layer.references;
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let usable = all.iter().filter(|other| {
+        vps.layers[other.index].sub_layers > temporal_id
+            && (temporal_id == 0 || other.max_sub_layers > temporal_id)
+    });
+    let usable: Vec<u8> = usable.map(|other| other.id).collect();
+    if vps.default_references_active {
+        return Ok(usable);
+    }
+    if !r.flag()? {
+        return Ok(Vec::new());
+    }
+    let mut count = 1;
+    if all.len() > 1 {
+        let bits = index_bits(all.len());
+        if !vps.one_active_reference {
+            count += r.bits(bits)? as usize;
+        }
+        if count != all.len() {
+            let mut layers = Vec::new();
+            for _ in 0..count {
+                let index = r.bits(bits)? as usize;
+                layers.push(all.get(index).ok_or(Error::Invalid("reference layer"))?.id);
+            }
+            return Ok(layers);
+        }
+    }
+    Ok(usable.into_iter().take(count).collect())
+}
+
+/// Reads the part of the slice header extension that concerns the POC.
+fn parse_poc_reset(
+    r: &mut BitReader,
+    length: u32,
+    nal_type: u8,
+    sps: &Sps,
+    pps: &Pps,
+    context: &LayerContext,
+) -> Result<PocReset> {
+    let mut reset = PocReset::default();
+    if length == 0 {
+        return Ok(reset);
+    }
+    if pps.poc_reset_info {
+        reset.kind = r.bits(2)?;
+    }
+    if reset.kind != 0 {
+        reset.period = Some(r.bits(6)?);
+    }
+    if reset.kind == 3 {
+        reset.full = r.flag()?;
+        reset.lsb = r.bits(sps.poc_lsb_bits)?;
+    }
+    let key = (16..=18).contains(&nal_type) || nal_type == 21;
+    let aligned = context.vps.poc_lsb_aligned;
+    let required = key && (!aligned || context.layer.references.is_empty());
+    if required || aligned && r.flag()? {
+        reset.msb_cycle = Some(r.ue()?);
+    }
+    Ok(reset)
+}
+
 impl SliceHeader {
     /// Which set of initial context values applies (9.3.2.2).
     pub fn init_type(&self) -> usize {
@@ -198,6 +289,7 @@ impl SliceHeader {
         sps: &Sps,
         pps: &Pps,
         previous: Option<&SliceHeader>,
+        layer: Option<&LayerContext>,
     ) -> Result<SliceHeader> {
         let r = &mut BitReader::new(data);
         let first = r.flag()?;
@@ -219,7 +311,7 @@ impl SliceHeader {
             let previous = previous.ok_or(Error::Invalid("dependent slice without a slice"))?;
             SliceHeader { segment_addr, dependent, ..previous.clone() }
         } else {
-            Self::parse_independent(r, nal_type, segment_addr, sps, pps)?
+            Self::parse_independent(r, nal_type, segment_addr, sps, pps, layer)?
         };
         if pps.tiles.is_some() || pps.wavefront {
             // Substreams follow each other without gaps, so sequential
@@ -232,7 +324,11 @@ impl SliceHeader {
         }
         if pps.slice_header_extension {
             let len = r.ue_max(256, "slice header extension")?;
-            r.skip(len as usize * 8)?;
+            let end = r.position() + len as usize * 8;
+            if let Some(layer) = layer {
+                header.poc_reset = parse_poc_reset(r, len, nal_type, sps, pps, layer)?;
+            }
+            r.skip(end.checked_sub(r.position()).ok_or(Error::Invalid("slice header extension"))?)?;
         }
         header.no_output_of_prior_pics = no_output_of_prior_pics;
         header.data_offset = r.byte_alignment()?;
@@ -245,8 +341,12 @@ impl SliceHeader {
         segment_addr: usize,
         sps: &Sps,
         pps: &Pps,
+        layer: Option<&LayerContext>,
     ) -> Result<SliceHeader> {
-        r.skip(pps.extra_slice_header_bits as usize)?;
+        let mut extra = [false; 8];
+        for extra in &mut extra[..pps.extra_slice_header_bits as usize] {
+            *extra = r.flag()?;
+        }
         let slice_type =
             [SliceType::B, SliceType::P, SliceType::I][r.ue_max(2, "slice type")? as usize];
         let pic_output = !pps.output_flag_present || r.flag()?;
@@ -255,8 +355,10 @@ impl SliceHeader {
         let mut long_term_refs = Vec::new();
         let mut temporal_mvp = false;
         let idr = nal_type == 19 || nal_type == 20;
-        if !idr {
+        if !idr || layer.is_some_and(|l| !l.layer.poc_lsb_not_present) {
             poc_lsb = r.bits(sps.poc_lsb_bits)?;
+        }
+        if !idr {
             let sets = &sps.short_term_ref_sets;
             if !r.flag()? {
                 short_term_refs = parse_ref_pic_set(r, sets.len() as u32, sets, true)?;
@@ -270,6 +372,8 @@ impl SliceHeader {
             }
             temporal_mvp = sps.temporal_mvp && r.flag()?;
         }
+        let reference_layers =
+            layer.map_or(Ok(Vec::new()), |layer| parse_reference_layers(r, layer))?;
         let has_chroma = sps.chroma.planes() > 1;
         let mut sao_luma = false;
         let mut sao_chroma = false;
@@ -295,7 +399,8 @@ impl SliceHeader {
             }
             let total = short_term_refs.before.iter().chain(&short_term_refs.after);
             let total = total.filter(|p| p.used).count()
-                + long_term_refs.iter().filter(|p: &&LongTermRef| p.used).count();
+                + long_term_refs.iter().filter(|p: &&LongTermRef| p.used).count()
+                + reference_layers.len();
             if total == 0 || total > MAX_REFS {
                 return Err(Error::Invalid("number of reference pictures"));
             }
@@ -364,6 +469,9 @@ impl SliceHeader {
             poc_lsb,
             short_term_refs,
             long_term_refs,
+            reference_layers,
+            poc_reset: PocReset::default(),
+            discardable: layer.is_some() && extra[0],
             temporal_mvp,
             num_refs,
             list_entries,

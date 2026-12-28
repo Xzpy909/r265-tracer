@@ -8,13 +8,40 @@
 //! the pictures with the hashes in the stream and reports the speed.
 //!
 //! The environment variable `THREADS` sets the number of threads, by default
-//! one per processor core.
+//! one per processor core. If `LAYERS` is set, all layers of the stream are
+//! decoded. Those above the base layer go to files of their own, with the
+//! number of the layer at the end of the name.
 
 use r265_tracer::{split_annex_b, Decoder, Frame, HashCheck, Options, Video};
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::path::PathBuf;
 use std::time::Instant;
+
+/// File for each layer.
+struct Output {
+    path: Option<PathBuf>,
+    files: BTreeMap<u8, BufWriter<File>>,
+}
+
+impl Output {
+    fn write(&mut self, layer: u8, frame: &Frame) -> std::io::Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let file = match self.files.entry(layer) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let mut path = path.clone().into_os_string();
+                if layer > 0 {
+                    path.push(format!(".{layer}"));
+                }
+                entry.insert(BufWriter::new(File::create(path)?))
+            }
+        };
+        write(frame, file)
+    }
+}
 
 #[derive(Default)]
 struct Summary {
@@ -27,10 +54,11 @@ struct Summary {
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let input = args.next().ok_or("usage: h265dec <input> [output.yuv]")?;
-    let mut output = args.next().map(File::create).transpose()?.map(BufWriter::new);
+    let mut output = Output { path: args.next().map(PathBuf::from), files: BTreeMap::new() };
 
     let mut options = Options::default();
-    options.verify_hashes = output.is_none();
+    options.verify_hashes = output.path.is_none();
+    options.layers = std::env::var_os("LAYERS").is_some();
     options.threads = std::env::var("THREADS").map_or(Ok(0), |threads| threads.parse())?;
     let mut summary = Summary::default();
     let mut errors = 0;
@@ -46,8 +74,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Err(error) => return Err(error.into()),
     }
-    if let Some(mut output) = output {
-        output.flush()?;
+    for file in output.files.values_mut() {
+        file.flush()?;
     }
     let Summary { frames, damaged, matching, different } = summary;
     println!(
@@ -63,7 +91,7 @@ fn decode_raw(
     stream: &[u8],
     options: Options,
     summary: &mut Summary,
-    output: &mut Option<BufWriter<File>>,
+    output: &mut Output,
 ) -> std::io::Result<u32> {
     let mut decoder = Decoder::new(options);
     let mut errors = 0;
@@ -83,19 +111,16 @@ fn decode_raw(
     Ok(errors)
 }
 
-fn take(
-    frame: &Frame,
-    summary: &mut Summary,
-    output: &mut Option<BufWriter<File>>,
-) -> std::io::Result<()> {
+fn take(frame: &Frame, summary: &mut Summary, output: &mut Output) -> std::io::Result<()> {
     summary.frames += 1;
-    summary.damaged += frame.damaged as u32;
-    summary.matching += (frame.hash == HashCheck::Match) as u32;
-    summary.different += (frame.hash == HashCheck::Mismatch) as u32;
-    match output {
-        Some(output) => write(frame, output),
-        None => Ok(()),
+    let layers = frame.layers.iter().map(|layer| (layer.id, &layer.frame));
+    for (layer, frame) in [(0, frame)].into_iter().chain(layers) {
+        summary.damaged += frame.damaged as u32;
+        summary.matching += (frame.hash == HashCheck::Match) as u32;
+        summary.different += (frame.hash == HashCheck::Mismatch) as u32;
+        output.write(layer, frame)?;
     }
+    Ok(())
 }
 
 fn write(frame: &Frame, output: &mut impl Write) -> std::io::Result<()> {

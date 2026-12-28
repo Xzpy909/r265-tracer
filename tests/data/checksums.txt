@@ -1,3 +1,4 @@
+alpha 6 b7add7814d4f9712
 amp_rect 8 2115e2af1e17f98a
 b_frames 14 053529ccaaddd921
 cross_depth 3 1c908e57f7460609
@@ -10,6 +11,7 @@ open_gop 24 c7b54a2ae21f8715
 overshoot 2 ea7982a4d155f8d5
 refresh 40 1161fee551eb8b75
 slices 5 aa9720847695285e
+stereo 6 182e1da715c111e5
 stress100027 4 9a93b01634da6577
 stress100131 5 2e375eebae238b7a
 stress100203 3 73814c3175b3a863

@@ -8,7 +8,7 @@ use crate::params::Sps;
 use crate::picture::Picture;
 use crate::sei::PictureInfo;
 use crate::slice::RefInfo;
-use crate::{Frame, HashCheck, Hdr, Plane};
+use crate::{Eye, Frame, HashCheck, Hdr, Layer, LayerKind, Plane};
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
@@ -71,6 +71,16 @@ struct End {
     hash: HashCheck,
 }
 
+/// A picture of a higher layer that is shown together with another one.
+pub(crate) struct Companion {
+    /// nuh_layer_id
+    pub layer: u8,
+    pub kind: LayerKind,
+    /// ViewId
+    pub view: u32,
+    pub picture: Arc<RefPicture>,
+}
+
 pub(crate) struct RefPicture {
     pub sps: Arc<Sps>,
     pub poc: i32,
@@ -80,6 +90,8 @@ pub(crate) struct RefPicture {
     pub key: bool,
     pub hdr: Hdr,
     pub info: PictureInfo,
+    pub eye: OnceLock<Eye>,
+    companions: Mutex<Vec<Companion>>,
     /// Dolby Vision metadata, which come behind the picture.
     pub dolby_vision: OnceLock<Vec<u8>>,
     /// Height of a band in luma samples, as a power of two.
@@ -105,6 +117,8 @@ impl RefPicture {
             key: false,
             hdr: Hdr::default(),
             info: PictureInfo::default(),
+            eye: OnceLock::new(),
+            companions: Mutex::new(Vec::new()),
             dolby_vision: OnceLock::new(),
             band_log2,
             bands: (0..count).map(|_| OnceLock::new()).collect(),
@@ -178,6 +192,16 @@ impl RefPicture {
         self.end.get().is_some()
     }
 
+    pub fn add_companion(&self, companion: Companion) {
+        self.companions.lock().unwrap_or_else(PoisonError::into_inner).push(companion);
+    }
+
+    /// Whether everything is finished that is shown together with it.
+    pub fn is_ready(&self) -> bool {
+        let companions = self.companions.lock().unwrap_or_else(PoisonError::into_inner);
+        self.is_finished() && companions.iter().all(|c| c.picture.is_finished())
+    }
+
     fn notify(&self) {
         // Whoever has found nothing under the lock is waiting by now.
         drop(self.lock.lock().unwrap_or_else(PoisonError::into_inner));
@@ -235,9 +259,18 @@ impl RefPicture {
             == (sps.width, sps.height, sps.chroma, sps.bit_depth_luma, sps.bit_depth_chroma)
     }
 
-    /// Copies the visible part. Waits for the end of the picture.
+    /// Copies the visible part. Waits for the end of the picture. Pictures of
+    /// higher layers are handed out only once.
     pub fn to_frame(&self) -> Frame {
         let end = self.wait_for(&self.end);
+        let companions =
+            std::mem::take(&mut *self.companions.lock().unwrap_or_else(PoisonError::into_inner));
+        let layers = companions.into_iter().map(|c| Layer {
+            id: c.layer,
+            kind: c.kind,
+            view: c.view,
+            frame: c.picture.to_frame(),
+        });
         let sps = &*self.sps;
         let [left, right, top, bottom] = sps.window;
         let width = sps.width - left - right;
@@ -271,6 +304,8 @@ impl RefPicture {
             chroma_location: sps.vui.chroma_loc,
             pixel_aspect: sps.vui.pixel_aspect,
             scan: self.info.scan(&sps.vui),
+            eye: self.eye.get().copied(),
+            layers: layers.collect(),
         }
     }
 }

@@ -313,7 +313,11 @@ fn sample_description(data: &[u8]) -> Result<Option<Description>> {
             b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => {
                 // The fields of a visual sample entry take 78 bytes.
                 let inner = entry.get(78..).ok_or(Error::Truncated)?;
-                let config = Config::parse(required(inner, b"hvcC")?)?;
+                let mut config = Config::parse(required(inner, b"hvcC")?)?;
+                if let Some(layers) = child(inner, b"lhvC") {
+                    // The base layer does not need these.
+                    let _ = config.add_layers(layers);
+                }
                 let number = |b: &[u8]| be32(b) as u64;
                 let pixel = child(inner, b"pasp").filter(|b| b.len() >= 8);
                 let dolby_vision = [b"dvcC", b"dvvC", b"dvwC"];
