@@ -9,6 +9,7 @@ use crate::poc::{self, Count, PocCounts, Position};
 use crate::reference::{Companion, RefPicture};
 use crate::sei::{self, PictureInfo};
 use crate::slice::{self, LayerContext, RefInfo, SliceHeader, SliceType};
+use crate::views::{Surroundings, UnitPicture, ViewRefs};
 use crate::work::{Condition, Job, Pool, RefLists, Slice, Work};
 use crate::{hash, Frame, Hdr, Options};
 use std::collections::{BTreeMap, VecDeque};
@@ -129,6 +130,7 @@ impl Sequence {
         &mut self,
         header: &SliceHeader,
         sps: &Arc<Sps>,
+        (layer, view): (u8, u8),
         poc: i32,
         number: u64,
         points: &[RecoveryPoint],
@@ -161,7 +163,7 @@ impl Sequence {
                     }
                 }
             });
-            Reference { info: RefInfo { poc, long_term, layer: 0 }, picture }
+            Reference { info: RefInfo { poc, long_term, layer, view }, picture }
         };
 
         let range = 1i32 << sps.poc_lsb_bits;
@@ -209,6 +211,8 @@ impl Sequence {
 #[derive(Default)]
 struct Unit {
     pictures: Vec<(u8, Arc<RefPicture>)>,
+    /// The same with their references, only in 3D-HEVC streams.
+    detailed: Vec<Arc<UnitPicture>>,
     /// Decoding can start here in all layers, without key frames.
     recovers: bool,
     /// The first picture is complete but has not been considered for output,
@@ -239,6 +243,9 @@ struct Current {
     last_header: Option<SliceHeader>,
     /// Reference picture lists of the current slice, unless it is unusable.
     refs: Option<Arc<RefLists>>,
+    /// Only in 3D-HEVC streams.
+    surroundings: Option<Surroundings>,
+    views: Option<Arc<ViewRefs>>,
     output: bool,
     /// The picture stands for its time in the output.
     main: bool,
@@ -553,9 +560,9 @@ impl Decoder {
         if starts {
             self.finish_before(layer);
             let started = if layer == 0 {
-                self.start_picture(nal_type, temporal_id == 0, &header, sets)
+                self.start_picture(nal_type, temporal_id, &header, sets)
             } else {
-                self.start_layer_picture(nal_type, layer, temporal_id == 0, &header, sets)
+                self.start_layer_picture(nal_type, layer, temporal_id, &header, sets)
             };
             let sequence =
                 if layer == 0 { &mut self.base } else { self.higher.entry(layer).or_default() };
@@ -613,10 +620,11 @@ impl Decoder {
     fn start_picture(
         &mut self,
         nal_type: u8,
-        lowest_sub_layer: bool,
+        temporal_id: u32,
         header: &SliceHeader,
         sets: Sets,
     ) -> Result<bool> {
+        let lowest_sub_layer = temporal_id == 0;
         let Sets { sps, pps, vps } = sets;
         let info = std::mem::take(&mut self.next_info);
         let key = (BLA_W_LP..=CRA).contains(&nal_type);
@@ -647,7 +655,8 @@ impl Decoder {
         if lowest_sub_layer && !sub_layer_non_reference && !leading {
             self.base.previous_poc = poc;
         }
-        if let Some(vps) = vps {
+        let detailed = vps.as_ref().is_some_and(|vps| vps.detailed);
+        if let Some(vps) = &vps {
             // Output goes by the POC that a decoder for one layer finds.
             let position = Position {
                 layer: 0,
@@ -659,7 +668,7 @@ impl Decoder {
                 first_of_unit: true,
                 reset: header.poc_reset,
             };
-            self.count_poc(&vps, &position);
+            self.count_poc(vps, &position);
         }
 
         let number = self.count;
@@ -680,6 +689,8 @@ impl Decoder {
         let mut picture = RefPicture::new(&sps, poc);
         picture.timestamp = self.timestamp;
         picture.key = key;
+        picture.temporal_id = temporal_id as u8;
+        picture.detailed = detailed;
         picture.hdr = self.hdr;
         picture.info = info;
         if restarts {
@@ -697,16 +708,19 @@ impl Decoder {
         let references = if idr {
             ReferenceSet::default()
         } else {
-            self.base.reference_picture_set(header, &sps, poc, number, &self.recovery_points)
+            let points = &self.recovery_points;
+            self.base.reference_picture_set(header, &sps, (0, 0), poc, number, points)
         };
         self.bump(&sps, true);
         let picture = Arc::new(picture);
         self.unit = Unit {
             pictures: vec![(0, picture.clone())],
+            detailed: Vec::new(),
             recovers: !key && (recovery_distance.is_some() || self.options.start_anywhere),
             pending: None,
         };
-        self.begin(0, number, picture, layout, references, header.pic_output, true, sps, pps);
+        let sets = Sets { sps, pps, vps };
+        self.begin(0, number, picture, layout, references, header.pic_output, true, sets);
         Ok(true)
     }
 
@@ -721,18 +735,27 @@ impl Decoder {
         references: ReferenceSet,
         output: bool,
         main: bool,
-        sps: Arc<Sps>,
-        pps: Arc<Pps>,
+        sets: Sets,
     ) {
+        let Sets { sps, pps, vps } = sets;
         let ReferenceSet { before, after, long_term, layers, .. } = &references;
         let near = before.iter().chain(after);
         let layers = layers.iter().flatten();
         let substitute = near.clone().min_by_key(|r| r.info.poc.abs_diff(picture.poc));
         let substitute = substitute.map(|r| r.picture.clone());
-        let all = near.chain(long_term).chain(layers);
+        let all = near.clone().chain(long_term);
+        let mut surroundings = None;
+        if let Some(vps) = vps.filter(|_| picture.detailed) {
+            surroundings = Surroundings::new(&vps, layer, &sps, &pps, &self.unit.detailed);
+            let references = all.clone().map(|r| (r.info.poc, r.picture.clone())).collect();
+            let picture = picture.clone();
+            self.unit.detailed.push(Arc::new(UnitPicture { layer, picture, references }));
+        }
+        let all = all.chain(layers).map(|r| &r.picture);
+        let others = surroundings.iter().flat_map(|s| &s.pictures).map(|other| &other.picture);
         let condition = Condition {
             damaged: false,
-            references: all.map(|r| r.picture.clone()).collect(),
+            references: all.chain(others).cloned().collect(),
             lost: references.lost,
             start: references.start,
             hash: None,
@@ -758,6 +781,8 @@ impl Decoder {
             references,
             last_header: None,
             refs: None,
+            surroundings,
+            views: None,
             output,
             main,
         });
@@ -883,10 +908,14 @@ impl Current {
         if !header.dependent {
             self.refs = None;
             self.refs = Some(Arc::new(self.build_lists(&mut header)?));
+            if let (Some(surroundings), Some(refs)) = (&self.surroundings, &self.refs) {
+                let views = surroundings.select(&header, refs, &self.sps, self.picture.poc);
+                self.views = views.map(Arc::new);
+            }
         }
         let refs = self.refs.clone().ok_or(Error::Invalid("dependent slice without a slice"))?;
         self.last_header = Some(header.clone());
-        let slice = Slice { header, refs, data };
+        let slice = Slice { header, refs, views: self.views.clone(), data };
         match &mut self.state {
             State::Working(work) => work.decode_slice(slice, &AtomicBool::new(false)),
             State::Collecting(_, slices) => {
@@ -1025,10 +1054,11 @@ impl Decoder {
         &mut self,
         nal_type: u8,
         layer: u8,
-        lowest_sub_layer: bool,
+        temporal_id: u32,
         header: &SliceHeader,
         sets: Sets,
     ) -> Result<bool> {
+        let lowest_sub_layer = temporal_id == 0;
         let Sets { sps, pps, vps } = sets;
         let vps = vps.ok_or(Error::Invalid("missing VPS"))?;
         let info = vps.layer(layer).ok_or(Error::Invalid("missing VPS"))?;
@@ -1083,7 +1113,9 @@ impl Decoder {
         let mut references = if idr {
             ReferenceSet::default()
         } else {
-            sequence.reference_picture_set(header, &sps, poc, number, &self.recovery_points)
+            let points = &self.recovery_points;
+            let origin = (layer, info.view_order as u8);
+            sequence.reference_picture_set(header, &sps, origin, poc, number, points)
         };
         sequence.stored.retain(|s| s.marking != Marking::Unused);
         let mut conversions = Vec::new();
@@ -1097,9 +1129,10 @@ impl Decoder {
             };
             let converter = pps.conversions.find(other, picture, &sps)?;
             let view = |id: u8| vps.layer(id).map_or(0, |layer| layer.view_id);
+            let order = |id: u8| vps.layer(id).map_or(0, |layer| layer.view_order as u8);
             let (own, first, other_view) = (info.view_id, view(0), view(other));
             let low = own <= first && own <= other_view || own >= first && own >= other_view;
-            let reference = RefInfo { poc, long_term: true, layer: other };
+            let reference = RefInfo { poc, long_term: true, layer: other, view: order(other) };
             let picture = match converter {
                 Some(converter) => {
                     let converted = Arc::new(RefPicture::new(&sps, picture.poc));
@@ -1118,6 +1151,9 @@ impl Decoder {
 
         let mut picture = RefPicture::new(&sps, poc);
         picture.layer = layer;
+        picture.temporal_id = temporal_id as u8;
+        picture.detailed = vps.detailed;
+        picture.view = info.view_order as u8;
         picture.key = key;
         match &main {
             Some(main) => {
@@ -1149,7 +1185,8 @@ impl Decoder {
         }
         self.unit.pictures.push((layer, picture.clone()));
         let output = header.pic_output;
-        self.begin(layer, number, picture, layout, references, output, main.is_none(), sps, pps);
+        let sets = Sets { sps, pps, vps: Some(vps) };
+        self.begin(layer, number, picture, layout, references, output, main.is_none(), sets);
         Ok(true)
     }
 

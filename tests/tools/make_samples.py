@@ -17,6 +17,7 @@ which FFmpeg and libde265 agree are taken: STRESS_SEEDS 0..800 and
 100000..100600.
 """
 
+import math
 import pathlib
 import subprocess
 import sys
@@ -205,6 +206,71 @@ def write_stereo(htm):
     return (work / "out1.yuv").read_bytes()
 
 
+# Number, first and last picture, focal length, position, shift, nearest and
+# farthest depth of two cameras.
+CAMERAS = """1 0 99 100 8 0 100 1000
+2 0 99 100 0 0 100 1000
+"""
+
+
+def scene(view, time, width, height):
+    """A ball in front of a slanted wall, and how near they are."""
+    luma, depth = bytearray(), bytearray()
+    for y in range(height):
+        for x in range(width):
+            near = 40 + y // 8 * 8
+            for near, inside in ((200, True), (near, False)):
+                place = x - view * 8 * (near / 255 * 0.9 + 0.1)
+                dx, dy = place - 44 - 5 * time, y - 44 - 2 * time
+                if not inside or dx * dx + dy * dy < 700:
+                    break
+            u, v = (dx, dy) if inside else (place, y)
+            value = 128 + 50 * math.sin(u / 5 + v / 9) + 40 * math.cos(v / 6 - u * v / 300)
+            # The second camera takes brighter pictures.
+            luma.append(int(value * (0.85, 0.95)[view]))
+            depth.append(near)
+    chroma = [luma[y * width + x] // 2 + 64 for y in range(0, height, 2)
+              for x in range(0, width, 2)]  # fmt: skip
+    chroma += [255 - value for value in chroma]
+    grey = bytes([128]) * (width * height // 2)
+    return bytes(luma) + bytes(chroma), bytes(depth) + grey
+
+
+def write_depth(htm):
+    """Writes a stream with two views and their depth maps. Returns the four
+    layers from the encoder.
+    """
+    work = pathlib.Path("/tmp")
+    frames = 9
+    for view in range(2):
+        pictures = [scene(view, time, 128, 128) for time in range(frames)]
+        for kind in range(2):
+            (work / f"in{2 * view + kind}.yuv").write_bytes(b"".join(p[kind] for p in pictures))
+    config = (htm / "cfg/3D-HEVC/baseCfg_2view+depth.cfg").read_text().replace("\r", "")
+    (work / "depth.cfg").write_text(config)
+    (work / "cameras.txt").write_text(CAMERAS)
+    (work / "sei.cfg").write_text(SEI)
+    arguments = [f"--InputFile_{i}={work}/in{i}.yuv" for i in range(4)]
+    arguments += [f"--ReconFile_{i}={work}/out{i}.yuv" for i in range(4)]
+    run(htm / "bin/TAppEncoderStatic", "-c", work / "depth.cfg", "-b", DATA / "depth.hevc",
+        *arguments, f"--CameraParameterFile={work}/cameras.txt", "--BaseViewCameraNumbers=1 2",
+        "-wdt", "128", "-hgt", "128", "-fr", "25", "-f", str(frames), "--QP=30 39",
+        "--IntraPeriod=8", "--SEIDecodedPictureHash=1")  # fmt: skip
+    return [(work / f"out{i}.yuv").read_bytes() for i in range(4)]
+
+
+def in_turn(layers):
+    """The pictures of depth map, view and depth map, without the empty chroma
+    of the maps.
+    """
+    size = 128 * 128
+    whole = size * 3 // 2
+    parts = []
+    for i in range(0, len(layers[0]), whole):
+        parts += [layers[0][i:i + size], layers[1][i:i + whole], layers[2][i:i + size]]
+    return b"".join(parts)
+
+
 # Sizes and bits per sample of two layers, filter for the lower one, and options.
 SCALABLE = {
     "spatial": ((96, 64, 8), (144, 96, 8), "null", []),
@@ -322,11 +388,14 @@ def main():
     layers = [("alpha", write_alpha()), ("stereo", write_stereo(pathlib.Path(sys.argv[3])))]
     # FFmpeg refuses scalable streams.
     scalable = {name: write_scalable(pathlib.Path(sys.argv[4]), name) for name in SCALABLE}
+    depth = write_depth(pathlib.Path(sys.argv[3]))
+    lines.append(f"depth 9 {fnv(depth[0]):016x}\n")
     for name, (base, _) in scalable.items():
         lines.append(f"{name} {5 if name == 'switch' else 6} {fnv(base):016x}\n")
     (DATA / "layers.txt").write_text(
         "".join(f"{name} 1 {2 if name == 'switch' else 6} {fnv(output):016x}\n"
-                for name, output in layers + [(n, both[1]) for n, both in scalable.items()]))
+                for name, output in layers + [(n, both[1]) for n, both in scalable.items()])
+        + f"depth 1 27 {fnv(in_turn(depth[1:])):016x}\n")
     for name, _ in layers:
         path = DATA / f"{name}.hevc"
         output = decode_ffmpeg(path, "-pix_fmt", "yuv420p")

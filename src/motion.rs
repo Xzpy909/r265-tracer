@@ -3,7 +3,9 @@
 use crate::params::{CtbLayout, Pps};
 use crate::picture::Picture;
 use crate::reference::RefPicture;
-use crate::slice::{SliceHeader, SliceType};
+use crate::slice::{RefInfo, SliceHeader, SliceType};
+
+pub(crate) mod views;
 
 /// Motion vector in quarter luma samples, as (x, y).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -28,6 +30,14 @@ impl Motion {
 
     pub fn uses(&self, list: usize) -> bool {
         self.ref_idx[list] >= 0
+    }
+
+    /// Restricts motion with two references to the first one.
+    pub fn make_single(&mut self) {
+        if self.uses(0) {
+            self.ref_idx[1] = -1;
+            self.mv[1] = Mv::default();
+        }
     }
 }
 
@@ -56,7 +66,7 @@ pub(crate) struct Context<'a> {
     pub ctb: usize,
 }
 
-fn scale(mv: Mv, from: i32, to: i32) -> Mv {
+pub(crate) fn scale(mv: Mv, from: i32, to: i32) -> Mv {
     let td = from.clamp(-128, 127);
     let tb = to.clamp(-128, 127);
     if td == 0 {
@@ -69,6 +79,55 @@ fn scale(mv: Mv, from: i32, to: i32) -> Mv {
         (product.signum() * ((product.abs() + 127) >> 8)).clamp(-32768, 32767) as i16
     };
     Mv(component(mv.0), component(mv.1))
+}
+
+/// Fills the list with pairs of its candidates, up to the number that the
+/// slice uses (8.5.3.2.4). Returns how many it has then.
+fn combine(header: &SliceHeader, list: &mut [Motion], mut count: usize) -> usize {
+    const PAIRS: [(usize, usize); 12] = [
+        (0, 1),
+        (1, 0),
+        (0, 2),
+        (2, 0),
+        (1, 2),
+        (2, 1),
+        (0, 3),
+        (3, 0),
+        (1, 3),
+        (3, 1),
+        (2, 3),
+        (3, 2),
+    ];
+    let max = header.max_merge_candidates;
+    let original = count;
+    if original < 2 {
+        return count;
+    }
+    for &(a, b) in PAIRS.iter().take(original * (original - 1)) {
+        if count >= max {
+            break;
+        }
+        let (a, b) = (list[a], list[b]);
+        if !a.uses(0) || !b.uses(1) {
+            continue;
+        }
+        let poc = |l: usize, m: &Motion| header.refs[l][m.ref_idx[l] as usize].poc;
+        if poc(0, &a) != poc(1, &b) || a.mv[0] != b.mv[1] {
+            list[count] = Motion { mv: [a.mv[0], b.mv[1]], ref_idx: [a.ref_idx[0], b.ref_idx[1]] };
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Candidate `zero` without motion: there is one for each reference index
+/// (8.5.3.2.5).
+fn zero_motion(header: &SliceHeader, zero: usize) -> Motion {
+    let [l0, l1] = header.num_refs;
+    let bi = header.slice_type == SliceType::B;
+    let refs = if bi { l0.min(l1) } else { l0 };
+    let ref_idx = if zero < refs { zero as i8 } else { 0 };
+    Motion { mv: [Mv(0, 0); 2], ref_idx: [ref_idx, if bi { ref_idx } else { -1 }] }
 }
 
 impl Context<'_> {
@@ -88,8 +147,12 @@ impl Context<'_> {
     pub fn merge(&self, block: &Block, index: usize) -> Motion {
         let header = self.header;
         let max = header.max_merge_candidates;
-        let mut list = [Motion::INTRA; 5];
-        let mut count = self.spatial_merge_candidates(block, &mut list);
+        let mut list = [Motion::INTRA; 6];
+        let mut count = 0;
+        for motion in self.spatial_merge_candidates(block).into_iter().flatten() {
+            list[count] = motion;
+            count += 1;
+        }
         if count > index {
             return list[index];
         }
@@ -109,51 +172,17 @@ impl Context<'_> {
         if count > index {
             return list[index];
         }
-        if header.slice_type == SliceType::B && count > 1 {
-            const PAIRS: [(usize, usize); 12] = [
-                (0, 1),
-                (1, 0),
-                (0, 2),
-                (2, 0),
-                (1, 2),
-                (2, 1),
-                (0, 3),
-                (3, 0),
-                (1, 3),
-                (3, 1),
-                (2, 3),
-                (3, 2),
-            ];
-            let original = count;
-            for &(a, b) in &PAIRS[..original * (original - 1)] {
-                if count == max {
-                    break;
-                }
-                let (a, b) = (list[a], list[b]);
-                if !a.uses(0) || !b.uses(1) {
-                    continue;
-                }
-                let poc = |l: usize, m: &Motion| header.refs[l][m.ref_idx[l] as usize].poc;
-                if poc(0, &a) != poc(1, &b) || a.mv[0] != b.mv[1] {
-                    list[count] =
-                        Motion { mv: [a.mv[0], b.mv[1]], ref_idx: [a.ref_idx[0], b.ref_idx[1]] };
-                    count += 1;
-                }
-            }
+        if header.slice_type == SliceType::B {
+            count = combine(header, &mut list, count);
         }
         if count > index {
             return list[index];
         }
-        // Zero motion, once for each reference index.
-        let zero = index - count;
-        let [l0, l1] = header.num_refs;
-        let bi = header.slice_type == SliceType::B;
-        let refs = if bi { l0.min(l1) } else { l0 };
-        let ref_idx = if zero < refs { zero as i8 } else { 0 };
-        Motion { mv: [Mv(0, 0); 2], ref_idx: [ref_idx, if bi { ref_idx } else { -1 }] }
+        zero_motion(header, index - count)
     }
 
-    fn spatial_merge_candidates(&self, b: &Block, list: &mut [Motion; 5]) -> usize {
+    /// Candidates A1, B1, B0, A0 and B2 (8.5.3.2.3).
+    fn spatial_merge_candidates(&self, b: &Block) -> [Option<Motion>; 5] {
         let (x, y) = (b.x as isize, b.y as isize);
         let (right, bottom) = (x + b.width as isize, y + b.height as isize);
         let level = self.pps.parallel_merge_log2;
@@ -164,40 +193,60 @@ impl Context<'_> {
             }
             self.neighbour(nx, ny)
         };
-        let mut count = 0;
-        let mut add = |motion: Option<Motion>, others: [Option<Motion>; 2]| {
-            if motion.is_some() && others.iter().all(|&other| other != motion) {
-                if let Some(motion) = motion {
-                    list[count] = motion;
-                    count += 1;
-                }
-            }
-            count
-        };
         let a1 = if b.second_column { None } else { candidate(x - 1, bottom - 1) };
-        add(a1, [None; 2]);
         let b1 = if b.second_row { None } else { candidate(right - 1, y - 1) };
-        add(b1, [a1, None]);
-        add(candidate(right, y - 1), [b1, None]);
-        let count = add(candidate(x - 1, bottom), [a1, None]);
-        if count == 4 {
-            return count;
+        let b0 = candidate(right, y - 1).filter(|m| b1 != Some(*m));
+        let a0 = candidate(x - 1, bottom).filter(|m| a1 != Some(*m));
+        // Comparisons are with what is there, whether it is a candidate or not.
+        let other_b1 = b1.filter(|m| a1 != Some(*m));
+        let mut list = [a1, other_b1, b0, a0, None];
+        if list.iter().flatten().count() < 4 {
+            list[4] = candidate(x - 1, y - 1).filter(|m| a1 != Some(*m) && b1 != Some(*m));
         }
-        add(candidate(x - 1, y - 1), [a1, b1])
+        list
     }
 
     /// Temporal candidate for a reference index of list `l` (8.5.3.2.8).
     fn temporal(&self, b: &Block, l: usize, ref_idx: usize) -> Option<Mv> {
         let col = self.collocated?;
+        self.collocated_places(b, |x, y| self.collocated_mv(col, x, y, l, ref_idx))
+    }
+
+    /// Tries the place next to the bottom right corner and the middle.
+    fn collocated_places<T>(
+        &self,
+        b: &Block,
+        find: impl Fn(usize, usize) -> Option<T>,
+    ) -> Option<T> {
         let (x, y) = (b.x + b.width, b.y + b.height);
         let ctb_log2 = self.pic.ctb_log2;
         let in_picture = x < self.pic.stride4 * 4 && y < self.pic.height4 * 4;
         if in_picture && b.y >> ctb_log2 == y >> ctb_log2 {
-            if let Some(mv) = self.collocated_mv(col, x, y, l, ref_idx) {
-                return Some(mv);
+            if let Some(found) = find(x, y) {
+                return Some(found);
             }
         }
-        self.collocated_mv(col, b.x + b.width / 2, b.y + b.height / 2, l, ref_idx)
+        find(b.x + b.width / 2, b.y + b.height / 2)
+    }
+
+    /// Vector of the collocated picture at a place, and what it refers to.
+    fn collocated_vector(
+        &self,
+        col: &RefPicture,
+        x: usize,
+        y: usize,
+        l: usize,
+    ) -> Option<(Mv, RefInfo)> {
+        match col.motion(x, y).lists {
+            [None, None] => None,
+            [Some(only), None] | [None, Some(only)] => Some(only),
+            lists @ [Some(_), Some(_)] => {
+                // Otherwise the list opposite to the one the collocated
+                // picture is in.
+                let backward = !self.header.no_backward_refs;
+                lists[if backward { 1 - self.header.collocated_list } else { l }]
+            }
+        }
     }
 
     fn collocated_mv(
@@ -208,16 +257,7 @@ impl Context<'_> {
         l: usize,
         ref_idx: usize,
     ) -> Option<Mv> {
-        let (mv, col_ref) = match col.motion(x, y).lists {
-            [None, None] => return None,
-            [Some(only), None] | [None, Some(only)] => only,
-            lists @ [Some(_), Some(_)] => {
-                // Otherwise the list opposite to the one the collocated
-                // picture is in.
-                let backward = !self.header.no_backward_refs;
-                lists[if backward { 1 - self.header.collocated_list } else { l }]?
-            }
-        };
+        let (mv, col_ref) = self.collocated_vector(col, x, y, l)?;
         let target = self.header.refs[l][ref_idx];
         if col_ref.long_term != target.long_term {
             return None;

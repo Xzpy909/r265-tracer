@@ -154,10 +154,12 @@ mod tests {
         layers[1].references.push(DirectReference { index: 0, id: 0, max_sub_layers: 7 });
         Vps {
             layers,
+            detailed: false,
             rep_formats: Vec::new(),
             default_references_active: true,
             one_active_reference: true,
             poc_lsb_aligned,
+            cameras: None,
         }
     }
 

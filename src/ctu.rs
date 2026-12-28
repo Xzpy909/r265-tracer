@@ -3,17 +3,22 @@
 
 use crate::cabac::{self, Cabac, Contexts};
 use crate::error::{Error, Result};
-use crate::inter::{self, Scratch};
+use crate::inter::{self, Extras, Scratch};
 use crate::intra::{self, BlockInfo};
 use crate::motion::{self, Block, Motion, Mv};
 use crate::params::{CtbLayout, Pcm, Pps, Sps};
-use crate::picture::{Picture, Sao, SaoMode, NOT_DECODED};
+use crate::picture::{Partition, Picture, Sao, SaoMode, NOT_DECODED};
 use crate::residual::{self, ResidualParams};
 use crate::simd;
 use crate::slice::{SliceHeader, SliceType};
 use crate::transform::Precision;
+use crate::views::ViewRefs;
 use crate::work::RefLists;
 use crate::{transform, ChromaFormat};
+
+mod views;
+
+use views::Areas;
 
 /// State that a dependent slice segment takes over from the one before it.
 pub(crate) struct Carry {
@@ -64,17 +69,78 @@ struct CodingUnit {
     chroma_modes: [u8; 4],
     /// Whether chroma may be predicted from the luma residual.
     cross_component: [bool; 4],
+    /// Prediction blocks that consist of two areas, in depth maps.
+    areas: [Option<Areas>; 4],
 }
 
-/// How a coding unit is divided into prediction blocks (PartMode).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Partition {
-    Whole,
-    /// Top and bottom; the first block has this many quarters of the height.
-    Rows(usize),
-    /// Left and right; the first block has this many quarters of the width.
-    Columns(usize),
-    Quarters,
+impl Partition {
+    /// The prediction blocks of a unit.
+    fn blocks(self, x: usize, y: usize, size: usize) -> [Option<Block>; 4] {
+        let whole = whole_block(x, y, size);
+        match self {
+            Partition::Whole => [Some(whole), None, None, None],
+            Partition::Rows(quarters) => {
+                let height = size / 4 * quarters;
+                let first = Block { height, ..whole };
+                let second =
+                    Block { y: y + height, height: size - height, second_row: true, ..whole };
+                [Some(first), Some(second), None, None]
+            }
+            Partition::Columns(quarters) => {
+                let width = size / 4 * quarters;
+                let first = Block { width, ..whole };
+                let second =
+                    Block { x: x + width, width: size - width, second_column: true, ..whole };
+                [Some(first), Some(second), None, None]
+            }
+            Partition::Quarters => {
+                let half = size / 2;
+                [(0, 0), (half, 0), (0, half), (half, half)]
+                    .map(|(dx, dy)| Some(whole_block(x + dx, y + dy, half)))
+            }
+        }
+    }
+}
+
+/// Motion of a prediction block as the stream codes it.
+enum CodedMotion {
+    /// Taken over from this candidate.
+    Merge(usize),
+    Vectors([Option<CodedVector>; 2]),
+}
+
+#[derive(Clone, Copy)]
+struct CodedVector {
+    ref_idx: usize,
+    difference: Mv,
+    /// Which of the two predictors it is a difference to.
+    predictor: usize,
+}
+
+impl CodingUnit {
+    /// A unit with one intra prediction mode and no residual.
+    fn intra(bypass: bool, mode: u8) -> CodingUnit {
+        CodingUnit {
+            bypass,
+            intra: true,
+            nxn: false,
+            implied_split: false,
+            max_transform_depth: 0,
+            luma_modes: [mode; 4],
+            chroma_modes: [mode; 4],
+            cross_component: [false; 4],
+            areas: [None; 4],
+        }
+    }
+
+    /// Index of the intra prediction block that contains a luma sample.
+    fn part(&self, sps: &Sps, x: usize, y: usize) -> usize {
+        if !self.nxn {
+            return 0;
+        }
+        let half = 1usize << (sps.min_cb_log2 - 1);
+        ((x & half != 0) as usize) | ((y & half != 0) as usize) << 1
+    }
 }
 
 /// Coded block flags of the chroma blocks of a transform tree node. The
@@ -113,6 +179,8 @@ pub(crate) struct SliceDecoder<'a> {
     luma_residual: Vec<i32>,
     /// Reference picture lists.
     refs: &'a RefLists,
+    /// Only for 3D-HEVC.
+    views: Option<&'a ViewRefs>,
     scratch: Scratch,
 }
 
@@ -127,13 +195,14 @@ impl<'a> SliceDecoder<'a> {
         layout: &'a CtbLayout,
         header: &'a SliceHeader,
         refs: &'a RefLists,
+        views: Option<&'a ViewRefs>,
         pic: &'a mut Picture,
         data: &'a [u8],
         carry: Option<Carry>,
         row_done: &mut dyn FnMut(&mut Picture) -> Result<()>,
     ) -> Result<Carry> {
         let cabac = Cabac::new(data, header.data_offset);
-        let mut decoder = Self::new(sps, pps, layout, header, refs, pic, cabac, carry)?;
+        let mut decoder = Self::new(sps, pps, layout, header, refs, views, pic, cabac, carry)?;
         decoder.slice_data(row_done)
     }
 
@@ -144,6 +213,7 @@ impl<'a> SliceDecoder<'a> {
         layout: &'a CtbLayout,
         header: &'a SliceHeader,
         refs: &'a RefLists,
+        views: Option<&'a ViewRefs>,
         pic: &'a mut Picture,
         cabac: Cabac<'a>,
         carry: Option<Carry>,
@@ -180,6 +250,7 @@ impl<'a> SliceDecoder<'a> {
             coeffs: [0; 32 * 32],
             luma_residual: Vec::new(),
             refs,
+            views,
             scratch: Scratch::new(),
         })
     }
@@ -349,7 +420,13 @@ impl<'a> SliceDecoder<'a> {
         let size = 1usize << log2;
         let (width, height) = (self.sps.width, self.sps.height);
         let can_split = log2 > self.sps.min_cb_log2;
-        let split = if x + size <= width && y + size <= height && can_split {
+        let inside = x + size <= width && y + size <= height;
+        // Depth maps can be divided no further than the texture.
+        let follows =
+            |views: &ViewRefs| views.texture_unit(x, y).is_some_and(|unit| unit.0 >= log2);
+        let split = if inside && self.views.is_some_and(follows) {
+            false
+        } else if inside && can_split {
             let deeper = |s: &Self, x: isize, y: isize| {
                 s.available(x, y) && s.pic.cu_depth[s.pic.unit(x as usize, y as usize)] > depth
             };
@@ -409,16 +486,12 @@ impl<'a> SliceDecoder<'a> {
             Picture::fill(&mut self.pic.keep, stride4, x, y, size, true);
         }
         Picture::fill(&mut self.pic.cu_depth, stride4, x, y, size, depth);
+        if let Some(views) = self.views {
+            return self.view_unit(views, (x, y), log2, depth, bypass);
+        }
         let mut intra = true;
         if self.header.slice_type != SliceType::I {
-            let skipped = |s: &Self, x: isize, y: isize| {
-                s.available(x, y) && s.pic.skipped[s.pic.unit(x as usize, y as usize)]
-            };
-            let (left, above) = (
-                skipped(self, x as isize - 1, y as isize),
-                skipped(self, x as isize, y as isize - 1),
-            );
-            if self.bin(cabac::CU_SKIP + left as usize + above as usize) {
+            if self.skip_flag(x, y) {
                 Picture::fill(&mut self.pic.skipped, stride4, x, y, size, true);
                 self.prediction_block((x, y), size, whole_block(x, y, size), depth, true)?;
                 self.mark_transform_edges(x, y, log2, false);
@@ -431,7 +504,28 @@ impl<'a> SliceDecoder<'a> {
             return self.inter_unit(x, y, log2, depth, bypass);
         }
         let nxn = log2 == self.sps.min_cb_log2 && !self.bin(cabac::PART_MODE);
+        self.intra_unit(x, y, log2, bypass, nxn)?;
+        self.finish_unit(x, y, size);
+        Ok(())
+    }
 
+    /// cu_skip_flag
+    fn skip_flag(&mut self, x: usize, y: usize) -> bool {
+        let skipped = |s: &Self, x: isize, y: isize| {
+            s.available(x, y) && s.pic.skipped[s.pic.unit(x as usize, y as usize)]
+        };
+        let left = skipped(self, x as isize - 1, y as isize);
+        let above = skipped(self, x as isize, y as isize - 1);
+        self.bin(cabac::CU_SKIP + left as usize + above as usize)
+    }
+
+    /// The rest of a coding unit that is predicted from its neighbours.
+    fn intra_unit(&mut self, x: usize, y: usize, log2: u32, bypass: bool, nxn: bool) -> Result<()> {
+        let size = 1usize << log2;
+        let stride4 = self.pic.stride4;
+        if nxn {
+            self.set_partition(x, y, size, Partition::Quarters);
+        }
         let pcm = match self.sps.pcm {
             Some(pcm) if !nxn && (pcm.min_log2..=pcm.max_log2).contains(&log2) => {
                 self.cabac.pcm_flag().then_some(pcm)
@@ -444,11 +538,23 @@ impl<'a> SliceDecoder<'a> {
             Picture::fill(&mut self.pic.intra_mode, stride4, x, y, size, intra::DC);
             Picture::fill(&mut self.pic.decoded, stride4, x, y, size, true);
         } else {
-            let cu = self.prediction_modes(x, y, log2, bypass, nxn);
+            let mut cu = self.prediction_modes(x, y, log2, bypass, nxn);
+            if let Some(views) = self.views {
+                if self.intra_extension(views, &mut cu, x, y, log2)? {
+                    return Ok(());
+                }
+            }
             self.transform_tree(&cu, (x, y), (x, y), log2, 0, 0, [[true; 2]; 2])?;
         }
-        self.finish_unit(x, y, size);
         Ok(())
+    }
+
+    /// Notes how a unit is divided, if other pictures need to know.
+    fn set_partition(&mut self, x: usize, y: usize, size: usize, partition: Partition) {
+        let stride4 = self.pic.stride4;
+        if let Some(maps) = &mut self.pic.views {
+            Picture::fill(&mut maps.partitions, stride4, x, y, size, partition);
+        }
     }
 
     fn finish_unit(&mut self, x: usize, y: usize, size: usize) {
@@ -461,36 +567,26 @@ impl<'a> SliceDecoder<'a> {
     fn inter_unit(&mut self, x: usize, y: usize, log2: u32, depth: u8, bypass: bool) -> Result<()> {
         let size = 1usize << log2;
         let partition = self.inter_partition(log2);
-        let whole = whole_block(x, y, size);
+        self.set_partition(x, y, size, partition);
         let mut merged = false;
-        match partition {
-            Partition::Whole => {
-                merged = self.prediction_block((x, y), size, whole, depth, false)?;
-            }
-            Partition::Rows(quarters) => {
-                let height = size / 4 * quarters;
-                let first = Block { height, ..whole };
-                let second =
-                    Block { y: y + height, height: size - height, second_row: true, ..whole };
-                self.prediction_block((x, y), size, first, depth, false)?;
-                self.prediction_block((x, y), size, second, depth, false)?;
-            }
-            Partition::Columns(quarters) => {
-                let width = size / 4 * quarters;
-                let first = Block { width, ..whole };
-                let second =
-                    Block { x: x + width, width: size - width, second_column: true, ..whole };
-                self.prediction_block((x, y), size, first, depth, false)?;
-                self.prediction_block((x, y), size, second, depth, false)?;
-            }
-            Partition::Quarters => {
-                let half = size / 2;
-                for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
-                    let block = whole_block(x + dx, y + dy, half);
-                    self.prediction_block((x, y), size, block, depth, false)?;
-                }
-            }
+        for block in partition.blocks(x, y, size).into_iter().flatten() {
+            let merge = self.prediction_block((x, y), size, block, depth, false)?;
+            merged = merge && partition == Partition::Whole;
         }
+        self.inter_residual((x, y), log2, bypass, partition, merged)?;
+        self.finish_unit(x, y, size);
+        Ok(())
+    }
+
+    /// Residual of an inter unit. `merged` units always have one.
+    fn inter_residual(
+        &mut self,
+        (x, y): (usize, usize),
+        log2: u32,
+        bypass: bool,
+        partition: Partition,
+        merged: bool,
+    ) -> Result<()> {
         if merged || self.bin(cabac::RQT_ROOT_CBF) {
             let max_transform_depth = self.sps.max_transform_depth_inter;
             let cu = CodingUnit {
@@ -502,12 +598,12 @@ impl<'a> SliceDecoder<'a> {
                 luma_modes: [intra::DC; 4],
                 chroma_modes: [intra::DC; 4],
                 cross_component: [true; 4],
+                areas: [None; 4],
             };
             self.transform_tree(&cu, (x, y), (x, y), log2, 0, 0, [[true; 2]; 2])?;
         } else {
             self.mark_transform_edges(x, y, log2, false);
         }
-        self.finish_unit(x, y, size);
         Ok(())
     }
 
@@ -550,10 +646,68 @@ impl<'a> SliceDecoder<'a> {
         depth: u8,
         skip: bool,
     ) -> Result<bool> {
+        let coded = self.prediction_unit(&block, depth, skip)?;
+        let motion = match &coded {
+            CodedMotion::Merge(index) => {
+                let source = self.merge_source(&block, (cu_x, cu_y), cu_size);
+                let mut motion = self.motion_context().merge(&source, *index);
+                if block.width + block.height == 12 {
+                    motion.make_single();
+                }
+                motion
+            }
+            CodedMotion::Vectors(vectors) => self.predicted_motion(&block, vectors),
+        };
+        self.store_motion(&block, motion);
+        let Block { x, y, width, height, .. } = block;
+        let stride4 = self.pic.stride4;
+        Picture::fill_rect(&mut self.pic.decoded, stride4, x, y, width, height, true);
+        let extras = Extras::default();
+        inter::predict(
+            self.pic,
+            self.refs,
+            self.header,
+            &block,
+            &motion,
+            &extras,
+            &mut self.scratch,
+        );
+        self.mark_inner_edges((cu_x, cu_y), &block);
+        Ok(matches!(coded, CodedMotion::Merge(_)))
+    }
+
+    fn store_motion(&mut self, block: &Block, motion: Motion) {
+        let &Block { x, y, width, height, .. } = block;
+        let stride4 = self.pic.stride4;
+        Picture::fill_rect(&mut self.pic.motion, stride4, x, y, width, height, motion);
+    }
+
+    /// Records edges between the blocks of a unit; those around it are also
+    /// edges of transform blocks.
+    fn mark_inner_edges(&mut self, (cu_x, cu_y): (usize, usize), block: &Block) {
+        let &Block { x, y, width, height, .. } = block;
+        if x > cu_x && x % 8 == 0 {
+            self.mark_edge(x, y, height / 4, true, false, false);
+        }
+        if y > cu_y && y % 8 == 0 {
+            self.mark_edge(x, y, width / 4, false, false, false);
+        }
+    }
+
+    /// The block that merge candidates are taken for. With parallel merging,
+    /// all blocks of an 8x8 unit share the candidates of the whole unit.
+    fn merge_source(&self, block: &Block, (x, y): (usize, usize), size: usize) -> Block {
+        if self.pps.parallel_merge_log2 > 2 && size == 8 {
+            whole_block(x, y, size)
+        } else {
+            *block
+        }
+    }
+
+    /// prediction_unit()
+    fn prediction_unit(&mut self, block: &Block, depth: u8, skip: bool) -> Result<CodedMotion> {
         let header = self.header;
-        let merge = skip || self.bin(cabac::MERGE_FLAG);
-        let mut motion = Motion::INTRA;
-        if merge {
+        if skip || self.bin(cabac::MERGE_FLAG) {
             let max = header.max_merge_candidates;
             let mut index = 0;
             if max > 1 && self.bin(cabac::MERGE_IDX) {
@@ -562,59 +716,41 @@ impl<'a> SliceDecoder<'a> {
                     index += 1;
                 }
             }
-            // With parallel merging, all blocks of an 8x8 unit share the
-            // candidates of the whole unit.
-            let shared = self.pps.parallel_merge_log2 > 2 && cu_size == 8;
-            let source = if shared { whole_block(cu_x, cu_y, cu_size) } else { block };
-            motion = self.motion_context().merge(&source, index);
-            if motion.uses(1) && motion.uses(0) && block.width + block.height == 12 {
-                motion.ref_idx[1] = -1;
-                motion.mv[1] = Mv::default();
-            }
-        } else {
-            let mut lists = [true, false];
-            if header.slice_type == SliceType::B {
-                let small = block.width + block.height == 12;
-                if !small && self.bin(cabac::INTER_PRED_IDC + depth as usize) {
-                    lists = [true, true];
-                } else if self.bin(cabac::INTER_PRED_IDC + 4) {
-                    lists = [false, true];
-                }
-            }
-            for l in 0..2 {
-                if !lists[l] {
-                    continue;
-                }
-                let ref_idx = self.ref_idx(header.num_refs[l]);
-                let difference = if l == 1 && header.mvd_l1_zero && lists[0] {
-                    Mv::default()
-                } else {
-                    self.mv_difference()?
-                };
-                let index = self.bin(cabac::MVP_FLAG) as usize;
-                let predictor = self.motion_context().predict(&block, l, ref_idx, index);
-                motion.ref_idx[l] = ref_idx as i8;
-                motion.mv[l] = Mv(
-                    predictor.0.wrapping_add(difference.0),
-                    predictor.1.wrapping_add(difference.1),
-                );
+            return Ok(CodedMotion::Merge(index));
+        }
+        let mut lists = [true, false];
+        if header.slice_type == SliceType::B {
+            let small = block.width + block.height == 12;
+            if !small && self.bin(cabac::INTER_PRED_IDC + depth as usize) {
+                lists = [true, true];
+            } else if self.bin(cabac::INTER_PRED_IDC + 4) {
+                lists = [false, true];
             }
         }
+        let mut vectors = [None; 2];
+        for l in (0..2).filter(|&l| lists[l]) {
+            let ref_idx = self.ref_idx(header.num_refs[l]);
+            let difference = if l == 1 && header.mvd_l1_zero && lists[0] {
+                Mv::default()
+            } else {
+                self.mv_difference()?
+            };
+            let predictor = self.bin(cabac::MVP_FLAG) as usize;
+            vectors[l] = Some(CodedVector { ref_idx, difference, predictor });
+        }
+        Ok(CodedMotion::Vectors(vectors))
+    }
 
-        let Block { x, y, width, height, .. } = block;
-        let stride4 = self.pic.stride4;
-        Picture::fill_rect(&mut self.pic.motion, stride4, x, y, width, height, motion);
-        Picture::fill_rect(&mut self.pic.decoded, stride4, x, y, width, height, true);
-        inter::predict(self.pic, self.refs, header, &block, &motion, &mut self.scratch);
-        // Edges between the blocks of the unit; those around it are also
-        // edges of transform blocks.
-        if x > cu_x && x % 8 == 0 {
-            self.mark_edge(x, y, height / 4, true, false, false);
+    fn predicted_motion(&self, block: &Block, vectors: &[Option<CodedVector>; 2]) -> Motion {
+        let mut motion = Motion::INTRA;
+        for (l, vector) in vectors.iter().enumerate() {
+            let Some(CodedVector { ref_idx, difference, predictor }) = *vector else { continue };
+            let predictor = self.motion_context().predict(block, l, ref_idx, predictor);
+            motion.ref_idx[l] = ref_idx as i8;
+            motion.mv[l] =
+                Mv(predictor.0.wrapping_add(difference.0), predictor.1.wrapping_add(difference.1));
         }
-        if y > cu_y && y % 8 == 0 {
-            self.mark_edge(x, y, width / 4, false, false, false);
-        }
-        Ok(merge)
+        motion
     }
 
     fn motion_context(&self) -> motion::Context<'_> {
@@ -722,12 +858,20 @@ impl<'a> SliceDecoder<'a> {
         let parts = if nxn { 4 } else { 1 };
         let size = (1usize << log2) >> nxn as u32;
         let mut most_probable = [false; 4];
-        for flag in &mut most_probable[..parts] {
-            *flag = self.bin(cabac::PREV_INTRA_LUMA_PRED);
+        let mut areas = [None; 4];
+        for i in 0..parts {
+            if let Some(views) = self.views {
+                areas[i] = self.areas(views, log2 - nxn as u32);
+            }
+            most_probable[i] = areas[i].is_none() && self.bin(cabac::PREV_INTRA_LUMA_PRED);
         }
         let mut luma_modes = [intra::DC; 4];
         for i in 0..parts {
             let (px, py) = (x + (i & 1) * size, y + (i >> 1) * size);
+            if areas[i].is_some() {
+                Picture::fill(&mut self.pic.intra_mode, self.pic.stride4, px, py, size, intra::DC);
+                continue;
+            }
             let mut candidates = self.candidate_modes(px, py, x, y);
             let mode = if most_probable[i] {
                 let index = if self.cabac.bypass() { 1 + self.cabac.bypass() as usize } else { 0 };
@@ -782,6 +926,7 @@ impl<'a> SliceDecoder<'a> {
             luma_modes,
             chroma_modes,
             cross_component,
+            areas,
         }
     }
 
@@ -857,12 +1002,7 @@ impl<'a> SliceDecoder<'a> {
         let cbf_luma = (!cu.intra && depth == 0 && !any_chroma)
             || self.bin(cabac::CBF_LUMA + (depth == 0) as usize);
         // Index of the prediction block this transform block lies in.
-        let part = if cu.nxn {
-            let half = 1usize << (sps.min_cb_log2 - 1);
-            ((x & half != 0) as usize) | ((y & half != 0) as usize) << 1
-        } else {
-            0
-        };
+        let part = cu.part(sps, x, y);
         self.transform_unit(cu, (x, y), base, log2, index, part, cbf_luma, cbf)
     }
 
@@ -1084,7 +1224,10 @@ impl<'a> SliceDecoder<'a> {
 
         let stride = self.pic.planes[c].width;
         let start = y * stride + x;
-        if cu.intra {
+        let areas = if is_luma { cu.areas[cu.part(self.sps, x, y)] } else { None };
+        if let (Some(areas), Some(views)) = (areas, self.views) {
+            self.predict_areas(views, &areas, x, y, log2)?;
+        } else if cu.intra {
             let mut neighbours = [0u16; intra::MAX_NEIGHBOURS];
             self.gather_neighbours(c, x, y, size, &mut neighbours);
             let info = BlockInfo {
@@ -1177,6 +1320,26 @@ impl<'a> SliceDecoder<'a> {
         Ok(())
     }
 
+    /// Whether intra prediction can use the block that contains a luma sample.
+    fn usable_for_intra(&self, x: isize, y: isize) -> bool {
+        let inter = |s: &Self| !s.pic.motion[s.pic.unit(x as usize, y as usize)].is_intra();
+        self.available(x, y) && !(self.pps.constrained_intra_pred && inter(self))
+    }
+
+    /// The row of samples above another one, as it was before the filters.
+    fn row_above(&self, c: usize, y: usize) -> &[u16] {
+        let sy = if c == 0 { 1 } else { self.sps.chroma.subsampling().1 };
+        let plane = &self.pic.planes[c];
+        let ctb_row = (y * sy) >> self.sps.ctb_log2;
+        if y == 0 {
+            &[]
+        } else if y * sy == ctb_row << self.sps.ctb_log2 && self.pic.filtered_rows == ctb_row {
+            &self.pic.unfiltered[c][..]
+        } else {
+            &plane.data[(y - 1) * plane.width..][..plane.width]
+        }
+    }
+
     /// Collects the neighbouring samples of a block in the order that
     /// `intra::predict` expects and substitutes missing ones (8.4.4.2.2).
     fn gather_neighbours(
@@ -1187,24 +1350,11 @@ impl<'a> SliceDecoder<'a> {
         size: usize,
         out: &mut [u16; intra::MAX_NEIGHBOURS],
     ) {
-        let constrained = self.pps.constrained_intra_pred;
-        let usable = |x: isize, y: isize| {
-            self.available(x, y)
-                && !(constrained
-                    && !self.pic.motion[self.pic.unit(x as usize, y as usize)].is_intra())
-        };
+        let usable = |x: isize, y: isize| self.usable_for_intra(x, y);
         let (sx, sy) = if c == 0 { (1, 1) } else { self.sps.chroma.subsampling() };
         let plane = &self.pic.planes[c];
         let (data, stride) = (&plane.data[..], plane.width);
-        // The row above may have been filtered already.
-        let ctb_row = (y * sy) >> self.sps.ctb_log2;
-        let above = if y == 0 {
-            &[]
-        } else if y * sy == ctb_row << self.sps.ctb_log2 && self.pic.filtered_rows == ctb_row {
-            &self.pic.unfiltered[c][..]
-        } else {
-            &data[(y - 1) * stride..][..stride]
-        };
+        let above = self.row_above(c, y);
         let corner = 2 * size;
         let end = 4 * size + 1;
         // Samples of this component that one 4x4 luma unit covers.

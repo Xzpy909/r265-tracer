@@ -41,7 +41,18 @@ pub(crate) const CU_CHROMA_QP_OFFSET: usize = 161;
 pub(crate) const CU_CHROMA_QP_OFFSET_IDX: usize = 162;
 pub(crate) const RES_SCALE_ABS: usize = 163;
 pub(crate) const RES_SCALE_SIGN: usize = 171;
-pub(crate) const NUM_CONTEXTS: usize = 173;
+// Only for 3D-HEVC.
+pub(crate) const SKIP_INTRA: usize = 173;
+pub(crate) const NO_AREAS: usize = 174;
+pub(crate) const AREAS_BY_TEXTURE: usize = 175;
+pub(crate) const SKIP_INTRA_MODE: usize = 176;
+pub(crate) const DEPTH_PARTITIONS: usize = 177;
+pub(crate) const DC_ONLY: usize = 178;
+pub(crate) const RESIDUAL_WEIGHT: usize = 179;
+pub(crate) const ILLUMINATION: usize = 182;
+pub(crate) const DEPTH_DC_PRESENT: usize = 183;
+pub(crate) const DEPTH_DC_ABS: usize = 184;
+pub(crate) const NUM_CONTEXTS: usize = 185;
 
 /// Initial values for initType 0 (I slices), 1 and 2.
 #[rustfmt::skip]
@@ -79,6 +90,10 @@ const INIT_VALUES: [[u8; NUM_CONTEXTS]; 3] = [[
     154, 154,                          // cu_chroma_qp_offset_flag, cu_chroma_qp_offset_idx
     154, 154, 154, 154, 154, 154, 154, 154, // log2_res_scale_abs_plus1
     154, 154,                          // res_scale_sign_flag
+    185, 155, 154, 137,                // skip_intra_flag, no_dim_flag, depth_intra_mode_idx_flag, skip_intra_mode_idx
+    154, 154,                          // dbbp_flag, dc_only_flag
+    162, 153, 162, 154,                // iv_res_pred_weight_idx, illu_comp_flag
+    64, 154,                         // depth_dc_present_flag, depth_dc_abs
 ], [
     153,                               // sao_merge_left_flag, sao_merge_up_flag
     185,                               // sao_type_idx
@@ -120,6 +135,10 @@ const INIT_VALUES: [[u8; NUM_CONTEXTS]; 3] = [[
     154, 154,                          // cu_chroma_qp_offset_flag, cu_chroma_qp_offset_idx
     154, 154, 154, 154, 154, 154, 154, 154, // log2_res_scale_abs_plus1
     154, 154,                          // res_scale_sign_flag
+    185, 141, 154, 137,                // skip_intra_flag, no_dim_flag, depth_intra_mode_idx_flag, skip_intra_mode_idx
+    154, 154,                          // dbbp_flag, dc_only_flag
+    162, 153, 162, 154,                // iv_res_pred_weight_idx, illu_comp_flag
+    0, 154,                          // depth_dc_present_flag, depth_dc_abs
 ], [
     153,                               // sao_merge_left_flag, sao_merge_up_flag
     160,                               // sao_type_idx
@@ -161,6 +180,10 @@ const INIT_VALUES: [[u8; NUM_CONTEXTS]; 3] = [[
     154, 154,                          // cu_chroma_qp_offset_flag, cu_chroma_qp_offset_idx
     154, 154, 154, 154, 154, 154, 154, 154, // log2_res_scale_abs_plus1
     154, 154,                          // res_scale_sign_flag
+    185, 154, 154, 137,                // skip_intra_flag, no_dim_flag, depth_intra_mode_idx_flag, skip_intra_mode_idx
+    154, 154,                          // dbbp_flag, dc_only_flag
+    162, 153, 162, 154,                // iv_res_pred_weight_idx, illu_comp_flag
+    0, 154,                          // depth_dc_present_flag, depth_dc_abs
 ]];
 
 #[rustfmt::skip]

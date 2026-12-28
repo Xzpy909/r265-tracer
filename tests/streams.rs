@@ -118,22 +118,27 @@ fn layers_are_bit_exact() {
         let frames = decode(split_annex_b(&stream), &all_layers());
         let mut layers = Vec::new();
         for frame in &frames {
-            let mut picture = match &frame.layers[..] {
-                [layer] => {
-                    assert_eq!((frame.layer, layer.id, layer.frame.layer), (0, 1, 1));
-                    layer.frame.clone()
-                }
+            let pictures = match &frame.layers[..] {
                 // The stream changes to the other layer at picture 4.
                 [] if name == "switch" && frame.poc < 4 => continue,
-                [] if name == "switch" && frame.layer == 1 => frame.clone(),
-                _ => panic!("{name}: number of layers"),
+                [] if name == "switch" && frame.layer == 1 => vec![frame.clone()],
+                higher => {
+                    let ids: Vec<_> = higher.iter().map(|l| (l.id, l.frame.layer)).collect();
+                    let expected: &[_] =
+                        if name == "depth" { &[(1, 1), (2, 2), (3, 3)] } else { &[(1, 1)] };
+                    assert_eq!((frame.layer, &ids[..]), (0, expected), "{name}");
+                    higher.iter().map(|layer| layer.frame.clone()).collect()
+                }
             };
-            assert_eq!(picture.poc, frame.poc);
-            assert!(!picture.damaged && picture.hash != HashCheck::Mismatch, "{name}");
-            if frame.layers.iter().any(|layer| matches!(layer.kind, LayerKind::Alpha(_))) {
-                picture.planes.truncate(1);
+            for (i, mut picture) in pictures.into_iter().enumerate() {
+                assert_eq!(picture.poc, frame.poc);
+                assert!(!picture.damaged && picture.hash != HashCheck::Mismatch, "{name}");
+                let kind = frame.layers.get(i).map(|layer| layer.kind);
+                if matches!(kind, Some(LayerKind::Alpha(_) | LayerKind::Depth)) {
+                    picture.planes.truncate(1);
+                }
+                layers.push(picture);
             }
-            layers.push(picture);
         }
         assert!(frames.windows(2).all(|f| f[0].poc < f[1].poc), "{name}");
         assert_eq!(line, format!("{name} 1 {} {:016x}", layers.len(), checksum(&layers)));
@@ -165,6 +170,24 @@ fn meaning_of_layers() {
         assert_eq!((frame.width, frame.height, frame.bit_depth_luma), (64, 48, 8));
         let larger = &layer.frame;
         assert_eq!((larger.width, larger.height, larger.bit_depth_luma), (128, 96, 10));
+    }
+}
+
+/// Two views, each with a depth map.
+#[test]
+fn depth_maps() {
+    let frames = decode(split_annex_b(&stream("depth")), &all_layers());
+    for frame in &frames {
+        let layers: Vec<_> = frame.layers.iter().map(|l| (l.kind, l.view)).collect();
+        let expected = [(LayerKind::Depth, 1), (LayerKind::View, 0), (LayerKind::Depth, 0)];
+        assert_eq!(layers, expected);
+        // The ball is nearer than the wall.
+        for map in [&frame.layers[0], &frame.layers[2]] {
+            let plane = &map.frame.planes[0];
+            let at = |x: usize, y: usize| plane.data[y * plane.width + x];
+            let ball = 44 + 5 * frame.poc as usize;
+            assert!(at(ball, 44 + 2 * frame.poc as usize) > at(2, 2) + 100);
+        }
     }
 }
 

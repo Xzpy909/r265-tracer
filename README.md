@@ -74,13 +74,12 @@ To try it on a file or a raw stream:
 | Profiles | Main, Main 10 and Main Still Picture: 8 and 10 bits, 4:2:0 |
 | Range extensions | 4:0:0, 4:2:0, 4:2:2 and 4:4:4 with 8 to 12 bits and all coding tools |
 | Metadata | colour description, HDR10 mastering display and light levels, HLG signalling, pixel aspect ratio, fields of interlaced video |
-| Layers | transparency, stereo and multiview video with depth maps (MV-HEVC), scalable video (SHVC), with `Options::layers` |
+| Layers | transparency, stereo and multiview video with depth maps (MV-HEVC), 3D video with depth maps that the prediction uses (3D-HEVC), scalable video (SHVC), with `Options::layers` |
 | Passed on as they are | HDR10+ and Dolby Vision metadata, closed captions |
 | Start | at any key frame (IDR, BLA or CRA) or recovery point, or anywhere with `Options::start_anywhere` |
 
 Not supported: more than 12 bits per sample, screen content coding, encrypted
-files, scalable video on top of H.264. Of 3D-HEVC only the base layer is
-decoded.
+files, scalable video on top of H.264.
 
 `Options::threads` lets several threads work, each on a different picture. The
 frames are the same, but come a few pictures later. On four cores of a 2.1 GHz
@@ -103,8 +102,8 @@ cargo test --release damaged` runs more of the latter. The same goes for files.
 conformance streams, 32 of them for the range extensions, and compares every
 frame. All of them match. The official streams of
 [ITU-T](https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/)
-match too, except for those with 16 bits per sample and for screen content.
-Of 3D-HEVC that is only the base layer, of the others it is all layers.
+match too, in all layers, except for those with 16 bits per sample, for screen
+content and for a base layer in H.264.
 
 Encoders use only part of H.265, so `src/stress.rs` also generates random
 streams. `tests/tools/make_samples.py` documents how the files in `tests/data`
@@ -116,8 +115,10 @@ Implements ITU-T H.265 (HEVC). Parsing, intra prediction, transforms and loop
 filters started as a copy of [heic-tracer](https://github.com/Xzpy909/heic-tracer),
 which has the same licenses. Claude wrote both from its knowledge of the
 specification, without the document at hand, and corrected them by comparing
-results with other decoders. No source code of other decoders was opened or
-copied. The section numbers in comments have not been checked against the
+results with other decoders. No source code of other decoders was
+copied. None was opened either, with one exception: for 3D-HEVC, that of the
+reference software was read to find out where the official streams differ from
+the text. The section numbers in comments have not been checked against the
 document. Only the parts for videos with several layers were written with it.
 
 HEVC is covered by patents in some countries. The licenses below do not grant
