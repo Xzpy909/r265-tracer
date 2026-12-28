@@ -1,6 +1,6 @@
 [package]
 name = "r265-tracer"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.75"
 description = "H.265 (HEVC) video decoder in pure Rust with no dependencies"

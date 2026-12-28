@@ -9,6 +9,13 @@
 
 H.265 (HEVC) video decoder in pure Rust without dependencies.
 
+To use it, add this to `Cargo.toml`:
+
+```toml
+[dependencies]
+r265-tracer = { git = "https://github.com/Xzpy909/r265-tracer", tag = "v1.0.0" }
+```
+
 To play a file:
 
 ```rust
@@ -90,7 +97,7 @@ The decoder uses vector instructions on x86-64 processors with AVX2 and, for
 8-bit video, on 64-bit ARM processors. These need `unsafe` code, all of which
 is in `src/simd.rs` and `src/simd/`. Other processors get safe code with the
 same results. To build without any `unsafe`, turn off the default
-features: `r265-tracer = { version = "0.1", default-features = false }`.
+features with `default-features = false`.
 
 ## Tests
 
