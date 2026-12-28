@@ -40,6 +40,9 @@ impl SliceDecoder<'_> {
         if views.header.depth && self.pic.planes.len() > 1 {
             return Err(Error::Unsupported("depth maps with chroma"));
         }
+        if self.sps.bit_depth_luma.max(self.sps.bit_depth_chroma) > 12 {
+            return Err(Error::Unsupported("3D-HEVC with more than 12 bits per sample"));
+        }
         if self.header.slice_type != SliceType::I {
             skipped = self.skip_flag(x, y);
             intra = !skipped;

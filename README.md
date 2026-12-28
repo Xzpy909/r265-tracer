@@ -72,14 +72,14 @@ To try it on a file or a raw stream:
 | --- | --- |
 | Input | MP4, MOV (also fragmented), MKV, WebM, MPEG-TS (`.ts`, `.m2ts`), AVI and FLV files, segments for streaming, raw H.265 streams (Annex B), single NAL units |
 | Profiles | Main, Main 10 and Main Still Picture: 8 and 10 bits, 4:2:0 |
-| Range extensions | 4:0:0, 4:2:0, 4:2:2 and 4:4:4 with 8 to 12 bits and all coding tools |
+| Range extensions | 4:0:0, 4:2:0, 4:2:2 and 4:4:4 with 8 to 16 bits and all coding tools |
 | Metadata | colour description, HDR10 mastering display and light levels, HLG signalling, pixel aspect ratio, fields of interlaced video |
 | Layers | transparency, stereo and multiview video with depth maps (MV-HEVC), 3D video with depth maps that the prediction uses (3D-HEVC), scalable video (SHVC), with `Options::layers` |
 | Passed on as they are | HDR10+ and Dolby Vision metadata, closed captions |
 | Start | at any key frame (IDR, BLA or CRA) or recovery point, or anywhere with `Options::start_anywhere` |
 
-Not supported: more than 12 bits per sample, screen content coding, encrypted
-files, scalable video on top of H.264.
+Not supported: screen content coding, encrypted files, scalable video on top
+of H.264, 3D-HEVC with more than 12 bits per sample.
 
 `Options::threads` lets several threads work, each on a different picture. The
 frames are the same, but come a few pictures later. On four cores of a 2.1 GHz
@@ -94,16 +94,16 @@ features: `r265-tracer = { version = "0.1", default-features = false }`.
 
 ## Tests
 
-`cargo test` compares the frames of short streams with the output of FFmpeg
-and libde265, and feeds damaged streams to the decoder. `FUZZ_ROUNDS=5000
+`cargo test` compares the frames of short streams with the output of FFmpeg,
+libde265 and the reference software, and feeds damaged streams to the decoder. `FUZZ_ROUNDS=5000
 cargo test --release damaged` runs more of the latter. The same goes for files.
 
 `python3 tests/tools/conformance.py <directory>` downloads 178 of the public
 conformance streams, 32 of them for the range extensions, and compares every
 frame. All of them match. The official streams of
 [ITU-T](https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/)
-match too, in all layers, except for those with 16 bits per sample, for screen
-content and for a base layer in H.264.
+match too, in all layers, except for those for screen content and the one with
+a base layer in H.264.
 
 Encoders use only part of H.265, so `src/stress.rs` also generates random
 streams. `tests/tools/make_samples.py` documents how the files in `tests/data`

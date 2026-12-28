@@ -1260,7 +1260,7 @@ impl<'a> SliceDecoder<'a> {
         }
         let max = (1i32 << bit_depth) - 1;
         let data = &mut self.pic.planes[c].data[start..];
-        if !simd::add_residual(data, stride, coeffs, size, max as i16) {
+        if bit_depth > 12 || !simd::add_residual(data, stride, coeffs, size, max as i16) {
             for (row, residual) in coeffs.chunks_exact(size).enumerate() {
                 for (d, &r) in data[row * stride..][..size].iter_mut().zip(residual) {
                     *d = (*d as i32 + r).clamp(0, max) as u16;

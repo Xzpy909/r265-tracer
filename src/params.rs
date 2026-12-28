@@ -131,7 +131,7 @@ pub(crate) fn index_bits(count: usize) -> u32 {
 }
 
 /// Largest supported number of bits per sample.
-const MAX_BIT_DEPTH: u32 = 12;
+const MAX_BIT_DEPTH: u32 = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Pcm {
@@ -401,9 +401,6 @@ impl Sps {
                 _ => own,
             }
             .ok_or(Error::Invalid("picture format"))?;
-        if bit_depth_luma.max(bit_depth_chroma) > MAX_BIT_DEPTH {
-            return Err(Error::Unsupported("more than 12 bits per sample"));
-        }
         let poc_lsb_bits = r.ue_max(12, "POC length")? + 4;
         let mut max_dec_pic_buffering = 1;
         let mut max_num_reorder = 0;

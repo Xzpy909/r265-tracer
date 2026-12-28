@@ -9,6 +9,7 @@ use crate::work::RefLists;
 use views::{Illumination, ResidualSource};
 
 pub(crate) mod views;
+mod wide;
 
 const LUMA: [[i16; 8]; 4] = [
     [0, 0, 0, 64, 0, 0, 0, 0],
@@ -88,6 +89,8 @@ pub(crate) struct Scratch {
     rows: Vec<i16>,
     /// Prediction from each list with 14 bits, padded to whole groups.
     predictions: [Vec<i16>; 2],
+    /// Only for more than 12 bits per sample.
+    wide: wide::WideScratch,
     /// Only for 3D-HEVC.
     residual: Option<Box<views::ResidualScratch>>,
 }
@@ -99,6 +102,7 @@ impl Scratch {
             sources: Sources { bytes: vec![0; extended], words: vec![0; extended] },
             rows: vec![0; extended],
             predictions: [vec![0; MAX * MAX], vec![0; MAX * MAX]],
+            wide: Default::default(),
             residual: None,
         }
     }
@@ -114,6 +118,25 @@ pub(crate) struct Extras<'a> {
     /// Compensation by list and component. If any is set, the weights of the
     /// slice do not apply.
     pub illumination: Option<[[Option<Illumination>; 3]; 2]>,
+}
+
+/// Whole samples that a vector moves a block by, and the fractions that are
+/// left, as indices of the filters. `sampling` is the subsampling of
+/// component `c`.
+fn split_vector(
+    (mx, my): (i32, i32),
+    c: usize,
+    sampling: (usize, usize),
+) -> ((isize, isize), (usize, usize)) {
+    // Vectors count quarter luma samples, so the unit is finer in subsampled
+    // planes. The chroma filters are for eighths in any case.
+    let split = |v: i32, sampling: usize| {
+        let shift = 1 + sampling as u32;
+        let fraction = (v & ((1 << shift) - 1)) as usize;
+        ((v >> shift) as isize, if c == 0 { fraction } else { fraction << (3 - shift) })
+    };
+    let ((x, fx), (y, fy)) = (split(mx, sampling.0), split(my, sampling.1));
+    ((x, y), (fx, fy))
 }
 
 /// Predicts all components of an inter block.
@@ -132,6 +155,11 @@ pub(crate) fn predict(
         let (width, height) = (block.width / sx, block.height / sy);
         let (x, y) = (block.x / sx, block.y / sy);
         let bit_depth = sps.bit_depth(c);
+        if bit_depth > 12 {
+            // Not for 3D-HEVC, which has nothing like that.
+            wide::predict(pic, refs, header, block, motion, c, scratch);
+            continue;
+        }
         let padded = width.next_multiple_of(LANES);
         // Not for the chroma of small blocks.
         let large = c == 0 || block.width > 8;
@@ -151,14 +179,10 @@ pub(crate) fn predict(
             let reference = &*refs[l][motion.ref_idx[l] as usize];
             let (mx, my) = (motion.mv[l].0 as i32, motion.mv[l].1 as i32);
             let (mx, my) = (mx << extras.mv_shift, my << extras.mv_shift);
-            // Vectors count quarter luma samples, so the unit is finer in
-            // subsampled planes. The chroma filters are for eighths.
-            let (shift_x, shift_y) = (1 + sx as u32, 1 + sy as u32);
-            let at = (x as isize + (mx >> shift_x) as isize, y as isize + (my >> shift_y) as isize);
-            let fraction = |v: i32, shift: u32| (v & ((1 << shift) - 1)) as usize;
-            let (fx, fy) = (fraction(mx, shift_x), fraction(my, shift_y));
+            let ((dx, dy), fractions) = split_vector((mx, my), c, (sx, sy));
+            let at = (x as isize + dx, y as isize + dy);
             let plain = header.weights.is_none() && illumination.is_none();
-            if (fx, fy) == (0, 0) && plain && !motion.uses(1 - l) {
+            if fractions == (0, 0) && plain && !motion.uses(1 - l) {
                 // Nothing to calculate.
                 let plane = &mut pic.planes[c];
                 let stride = plane.width;
@@ -166,9 +190,6 @@ pub(crate) fn predict(
                 gather(reference, c, at, width, rows.map(|row| &mut row[..width]));
                 continue 'components;
             }
-            // Chroma filters are for eighths in any case.
-            let scale = |f: usize, shift: u32| if c == 0 { f } else { f << (3 - shift) };
-            let fractions = (scale(fx, shift_x), scale(fy, shift_y));
             let size = (padded, height);
             let Scratch { sources, rows, predictions, .. } = scratch;
             let out = &mut predictions[l][..padded * height];

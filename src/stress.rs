@@ -268,6 +268,8 @@ fn scaling_lists(w: &mut BitWriter, rng: &mut Rng) {
 
 /// Seeds from here on use the coding tools of the range extensions.
 const FIRST_EXTENDED: u64 = 100_000;
+/// Seeds from here on have more than 12 bits per sample as well.
+const FIRST_DEEP: u64 = 200_000;
 
 struct Config {
     /// Range extension tools are in use, except for those that FFmpeg and
@@ -706,6 +708,7 @@ fn generate(seed: u64) -> Option<Vec<u8>> {
     let in_ctbs = |v: u32| v.div_ceil(1 << ctb_log2);
     let parallel = rng.below(3);
     let extended = seed >= FIRST_EXTENDED;
+    let deep = seed >= FIRST_DEEP;
     let config = Config {
         extended,
         all_tools: extended && seed % 4 == 0,
@@ -715,7 +718,7 @@ fn generate(seed: u64) -> Option<Vec<u8>> {
             .then(|| (split(rng, in_ctbs(width)), split(rng, in_ctbs(height)))),
         chroma: if extended { [0, 1, 2, 3, 3, 3] } else { [1, 1, 1, 0, 2, 3] }
             [rng.below(6) as usize],
-        depth_luma: [8, 8, 10, 12][rng.below(4) as usize],
+        depth_luma: if deep { [13, 14, 15, 16] } else { [8, 8, 10, 12] }[rng.below(4) as usize],
         sao: rng.chance(60),
         dependent_slices: rng.chance(50),
         filter_across_slices: rng.chance(60),
@@ -924,7 +927,9 @@ fn write_picture(
 /// The decoder must read back exactly what the generator wrote.
 #[test]
 fn round_trip() {
-    for seed in (0..300).chain(FIRST_EXTENDED..FIRST_EXTENDED + 300) {
+    let extended = FIRST_EXTENDED..FIRST_EXTENDED + 300;
+    let deep = FIRST_DEEP..FIRST_DEEP + 150;
+    for seed in (0..300).chain(extended).chain(deep) {
         let Some(stream) = generate(seed) else { continue };
         let mut decoder = Decoder::new(Options::default());
         let mut pictures = 0;
