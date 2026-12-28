@@ -1,6 +1,6 @@
 //! MP4 and MOV files (ISO/IEC 14496-12 and 14496-15), fragmented ones too.
 
-use crate::container::{Config, Edit, Packet, Track};
+use crate::container::{pixel_aspect, Config, DolbyVision, Edit, Packet, Track};
 use crate::error::{Error, Result};
 use crate::source::Source;
 use std::io::{Read, Seek};
@@ -206,7 +206,7 @@ fn read_track(trak: &[u8], moov: &[u8], file_len: u64) -> Result<Option<(bool, O
         return Ok(None);
     }
     let table = required(required(mdia, b"minf")?, b"stbl")?;
-    let Some(config) = sample_description(required(table, b"stsd")?)? else { return Ok(None) };
+    let Some(description) = sample_description(required(table, b"stsd")?)? else { return Ok(None) };
 
     let (timescale, duration) = time_header(required(mdia, b"mdhd")?)?;
     let movie_timescale = child(moov, b"mvhd").and_then(|b| time_header(b).ok()).map_or(1, |t| t.0);
@@ -222,10 +222,13 @@ fn read_track(trak: &[u8], moov: &[u8], file_len: u64) -> Result<Option<(bool, O
         duration = Some(end);
     }
     let track = Track {
-        config,
+        config: description.config,
         width: header.width,
         height: header.height,
         rotation: header.rotation,
+        mirrored: header.mirrored,
+        pixel_aspect: description.pixel_aspect,
+        dolby_vision: description.dolby_vision,
         duration,
         edit,
     };
@@ -264,6 +267,7 @@ struct TrackHeader {
     id: u32,
     enabled: bool,
     rotation: u16,
+    mirrored: bool,
     width: u32,
     height: u32,
 }
@@ -281,6 +285,9 @@ impl TrackHeader {
             *v = f.u32()? as i32;
         }
         let [a, b, _, c, d, ..] = matrix.map(i32::signum);
+        // A mirrored picture is mirrored first and then rotated.
+        let mirrored = a * d - b * c < 0;
+        let (a, b) = if mirrored { (-a, -b) } else { (a, b) };
         let rotation = match (a, b, c, d) {
             (0, 1, -1, 0) => 90,
             (-1, 0, 0, -1) => 180,
@@ -288,19 +295,34 @@ impl TrackHeader {
             _ => 0,
         };
         let (width, height) = (f.u32()? >> 16, f.u32()? >> 16);
-        Ok(TrackHeader { id, enabled: flags & 1 != 0, rotation, width, height })
+        Ok(TrackHeader { id, enabled: flags & 1 != 0, rotation, mirrored, width, height })
     }
 }
 
+struct Description {
+    config: Config,
+    pixel_aspect: Option<(u32, u32)>,
+    dolby_vision: Option<DolbyVision>,
+}
+
 /// Reads stsd. `None` if it describes something else than H.265.
-fn sample_description(data: &[u8]) -> Result<Option<Config>> {
+fn sample_description(data: &[u8]) -> Result<Option<Description>> {
     let entries = data.get(8..).ok_or(Error::Truncated)?;
     for (kind, entry) in boxes(entries) {
         match &kind {
             b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => {
                 // The fields of a visual sample entry take 78 bytes.
                 let inner = entry.get(78..).ok_or(Error::Truncated)?;
-                return Config::parse(required(inner, b"hvcC")?).map(Some);
+                let config = Config::parse(required(inner, b"hvcC")?)?;
+                let number = |b: &[u8]| be32(b) as u64;
+                let pixel = child(inner, b"pasp").filter(|b| b.len() >= 8);
+                let dolby_vision = [b"dvcC", b"dvvC", b"dvwC"];
+                let dolby_vision = dolby_vision.iter().find_map(|kind| child(inner, kind));
+                return Ok(Some(Description {
+                    config,
+                    pixel_aspect: pixel.and_then(|b| pixel_aspect(number(b), number(&b[4..]))),
+                    dolby_vision: dolby_vision.and_then(DolbyVision::parse),
+                }));
             }
             b"encv" => return Err(Error::Unsupported("encrypted video")),
             _ => {}

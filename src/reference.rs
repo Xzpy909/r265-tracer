@@ -6,6 +6,7 @@
 use crate::motion::{Motion, Mv};
 use crate::params::Sps;
 use crate::picture::Picture;
+use crate::sei::PictureInfo;
 use crate::slice::RefInfo;
 use crate::{Frame, HashCheck, Hdr, Plane};
 use std::ops::Range;
@@ -78,6 +79,9 @@ pub(crate) struct RefPicture {
     /// Whether decoding can start here.
     pub key: bool,
     pub hdr: Hdr,
+    pub info: PictureInfo,
+    /// Dolby Vision metadata, which come behind the picture.
+    pub dolby_vision: OnceLock<Vec<u8>>,
     /// Height of a band in luma samples, as a power of two.
     pub band_log2: u32,
     bands: Vec<OnceLock<Band>>,
@@ -100,6 +104,8 @@ impl RefPicture {
             timestamp: None,
             key: false,
             hdr: Hdr::default(),
+            info: PictureInfo::default(),
+            dolby_vision: OnceLock::new(),
             band_log2,
             bands: (0..count).map(|_| OnceLock::new()).collect(),
             end: OnceLock::new(),
@@ -257,9 +263,14 @@ impl RefPicture {
             key: self.key,
             damaged: end.damaged.is_some(),
             hash: end.hash,
-            color: sps.color,
+            color: sps.vui.color,
             hdr: self.hdr,
-            chroma_location: sps.chroma_loc,
+            hdr10_plus: self.info.hdr10_plus.clone(),
+            dolby_vision: self.dolby_vision.get().cloned(),
+            captions: self.info.captions.clone(),
+            chroma_location: sps.vui.chroma_loc,
+            pixel_aspect: sps.vui.pixel_aspect,
+            scan: self.info.scan(&sps.vui),
         }
     }
 }

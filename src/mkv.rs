@@ -1,6 +1,6 @@
 //! Matroska and WebM files (RFC 9559).
 
-use crate::container::{Config, Packet, Track};
+use crate::container::{pixel_aspect, Config, DolbyVision, Packet, Track};
 use crate::error::{Error, Result};
 use crate::source::Source;
 use std::io::{Read, Seek};
@@ -237,11 +237,16 @@ fn video_track(tracks: &[u8]) -> Result<(u64, Vec<u8>, Track)> {
             let size = |wanted| {
                 elements(video).find(|(id, _)| *id == wanted).map_or(0, |e| uint(e.1) as u32)
             };
+            let projection = elements(video).find(|(id, _)| *id == 0x7670).map_or(&[][..], |e| e.1);
+            let (rotation, mirrored) = orientation(projection);
             let track = Track {
                 config: Config::parse(config)?,
                 width: size(0xb0),
                 height: size(0xba),
-                rotation: 0,
+                rotation,
+                mirrored,
+                pixel_aspect: display_aspect(video),
+                dolby_vision: dolby_vision(entry),
                 duration: None,
                 edit: None,
             };
@@ -259,6 +264,48 @@ fn video_track(tracks: &[u8]) -> Result<(u64, Vec<u8>, Track)> {
         }
     }
     best.ok_or(problem)
+}
+
+/// Rotation and whether the picture is mirrored, from the Projection element.
+fn orientation(projection: &[u8]) -> (u16, bool) {
+    let degrees = |wanted| {
+        let value = elements(projection).find(|(id, _)| *id == wanted).and_then(|e| float(e.1));
+        // Multiples of 90 degrees, counterclockwise. The cast saturates.
+        (value.unwrap_or(0.0) / 90.0).round() as i32
+    };
+    let (yaw, pitch, roll) = (degrees(0x7673), degrees(0x7674), degrees(0x7675));
+    if pitch != 0 || yaw % 2 != 0 {
+        // This is about where to look in a spherical video.
+        return (0, false);
+    }
+    ((-(roll % 4)).rem_euclid(4) as u16 * 90, yaw % 4 != 0)
+}
+
+/// Shape of the pixels, from the size of the picture and that on the screen.
+fn display_aspect(video: &[u8]) -> Option<(u32, u32)> {
+    let find = |wanted| elements(video).find(|(id, _)| *id == wanted).map(|e| uint(e.1));
+    // DisplayUnit 4 means that the display size is unknown.
+    if find(0x54b2) == Some(4) {
+        return None;
+    }
+    let cropped = |size, one, other| {
+        let hidden = find(one).unwrap_or(0).checked_add(find(other).unwrap_or(0))?;
+        find(size)?.checked_sub(hidden)
+    };
+    let width = cropped(0xb0, 0x54cc, 0x54dd)?;
+    let height = cropped(0xba, 0x54bb, 0x54aa)?;
+    pixel_aspect(find(0x54b0)?.checked_mul(height)?, find(0x54ba)?.checked_mul(width)?)
+}
+
+/// Looks for a Dolby Vision configuration among the BlockAdditionMappings.
+fn dolby_vision(entry: &[u8]) -> Option<DolbyVision> {
+    let mut mappings = elements(entry).filter(|(id, _)| *id == 0x41e4);
+    mappings.find_map(|(_, mapping)| {
+        let find = |wanted| elements(mapping).find(|(id, _)| *id == wanted).map(|e| e.1);
+        let kind = u32::try_from(uint(find(0x41e7)?)).ok()?.to_be_bytes();
+        let known = [b"dvcC", b"dvvC", b"dvwC"].contains(&&kind);
+        DolbyVision::parse(find(0x41ed).filter(|_| known)?)
+    })
 }
 
 /// ContentEncodings: only the removal of a common prefix is supported.

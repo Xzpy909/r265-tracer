@@ -218,10 +218,21 @@ pub(crate) struct Sps {
     pub long_term_refs: Option<Vec<LongTermCandidate>>,
     pub temporal_mvp: bool,
     pub strong_intra_smoothing: bool,
+    pub vui: Vui,
+    pub tools: SpsTools,
+}
+
+/// Video usability information: how to show the pictures.
+#[derive(Default)]
+pub(crate) struct Vui {
+    pub pixel_aspect: Option<(u32, u32)>,
     pub color: Option<ColorInfo>,
     /// chroma_sample_loc_type_top_field
     pub chroma_loc: u8,
-    pub tools: SpsTools,
+    /// Each picture is a field.
+    pub fields: bool,
+    /// Picture timing SEI messages tell how fields make up the pictures.
+    pub field_info: bool,
 }
 
 impl Sps {
@@ -307,7 +318,9 @@ impl Sps {
         let mut max_latency = None;
         for _ in 0..if all_layers { max_sub_layers } else { 1 } {
             max_dec_pic_buffering = r.ue_max(15, "picture buffer size")? + 1;
-            max_num_reorder = r.ue_max(max_dec_pic_buffering - 1, "reorder depth")?;
+            max_num_reorder = r.ue_max(15, "reorder depth")?;
+            // Too small a buffer is an error of the encoder, but a harmless one.
+            max_dec_pic_buffering = max_dec_pic_buffering.max(max_num_reorder + 1);
             max_latency = r.ue()?.checked_sub(1).map(|n| n.saturating_add(max_num_reorder));
         }
         let min_cb_log2 = r.ue_max(3, "coding block size")? + 3;
@@ -366,11 +379,7 @@ impl Sps {
         }
         let temporal_mvp = r.flag()?;
         let strong_intra_smoothing = r.flag()?;
-        let mut color = None;
-        let mut chroma_loc = 0;
-        if r.flag()? {
-            (color, chroma_loc) = parse_vui(r, max_sub_layers)?;
-        }
+        let vui = if r.flag()? { parse_vui(r, max_sub_layers)? } else { Vui::default() };
         let mut tools = SpsTools::default();
         if r.flag()? {
             let range_extension = r.flag()?;
@@ -410,8 +419,7 @@ impl Sps {
             long_term_refs,
             temporal_mvp,
             strong_intra_smoothing,
-            color,
-            chroma_loc,
+            vui,
             tools,
         })
     }
@@ -485,15 +493,26 @@ pub(crate) fn parse_ref_pic_set(
     Ok(RefPicSet { before: list(negative, -1)?, after: list(positive, 1)? })
 }
 
-/// vui_parameters() (E.2.1). Returns the colour description and chroma siting.
-fn parse_vui(r: &mut BitReader, max_sub_layers: u32) -> Result<(Option<ColorInfo>, u8)> {
-    if r.flag()? && r.bits(8)? == 255 {
-        r.skip(32)?;
+/// Pixel aspect ratios by aspect_ratio_idc, from 1 on (table E.1).
+#[rustfmt::skip]
+const PIXEL_ASPECTS: [(u32, u32); 16] = [
+    (1, 1), (12, 11), (10, 11), (16, 11), (40, 33), (24, 11), (20, 11), (32, 11),
+    (80, 33), (18, 11), (15, 11), (64, 33), (160, 99), (4, 3), (3, 2), (2, 1),
+];
+
+/// vui_parameters() (E.2.1)
+fn parse_vui(r: &mut BitReader, max_sub_layers: u32) -> Result<Vui> {
+    let mut vui = Vui::default();
+    if r.flag()? {
+        vui.pixel_aspect = match r.bits(8)? {
+            0 => None,
+            255 => Some((r.bits(16)?, r.bits(16)?)).filter(|&(x, y)| x != 0 && y != 0),
+            index => PIXEL_ASPECTS.get(index as usize - 1).copied(),
+        };
     }
     if r.flag()? {
         r.skip(1)?;
     }
-    let mut color = None;
     if r.flag()? {
         r.skip(3)?;
         let mut info = ColorInfo { full_range: r.flag()?, ..ColorInfo::UNSPECIFIED };
@@ -502,14 +521,15 @@ fn parse_vui(r: &mut BitReader, max_sub_layers: u32) -> Result<(Option<ColorInfo
             info.transfer = r.bits(8)? as u16;
             info.matrix = r.bits(8)? as u16;
         }
-        color = Some(info);
+        vui.color = Some(info);
     }
-    let mut chroma_loc = 0;
     if r.flag()? {
-        chroma_loc = r.ue_max(5, "chroma sample location")? as u8;
+        vui.chroma_loc = r.ue_max(5, "chroma sample location")? as u8;
         r.ue_max(5, "chroma sample location")?;
     }
-    r.skip(3)?;
+    r.skip(1)?;
+    vui.fields = r.flag()?;
+    vui.field_info = r.flag()?;
     if r.flag()? {
         for _ in 0..4 {
             r.ue()?;
@@ -530,7 +550,7 @@ fn parse_vui(r: &mut BitReader, max_sub_layers: u32) -> Result<(Option<ColorInfo
             r.ue()?;
         }
     }
-    Ok((color, chroma_loc))
+    Ok(vui)
 }
 
 /// hrd_parameters(1, max_sub_layers - 1) (E.2.2)

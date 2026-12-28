@@ -36,6 +36,45 @@ impl Config {
     }
 }
 
+/// Kind of Dolby Vision that a file declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DolbyVision {
+    /// Profile. 5 has colours of its own (IPTPQc2), which look wrong when they
+    /// are taken for YCbCr. 7 and 8 can be shown without Dolby Vision.
+    pub profile: u8,
+    /// Level, which limits the size and the frame rate.
+    pub level: u8,
+    /// How to show the video without Dolby Vision: 1 is HDR10, 2 is SDR, 4 is
+    /// HLG, 6 is HDR10 from a Blu-ray disc, and 0 means that it is impossible.
+    pub compatibility: u8,
+    /// Whether there is a second layer. The decoder leaves it out.
+    pub enhancement_layer: bool,
+}
+
+impl DolbyVision {
+    /// Reads a configuration record (dvcC, dvvC).
+    pub fn parse(data: &[u8]) -> Option<DolbyVision> {
+        let &[_, _, a, b, c, ..] = data else { return None };
+        Some(DolbyVision {
+            profile: a >> 1,
+            level: (a & 1) << 5 | b >> 3,
+            compatibility: c >> 4,
+            enhancement_layer: b & 2 != 0,
+        })
+    }
+}
+
+/// Reduces the size of a pixel. `None` if it makes no sense.
+pub(crate) fn pixel_aspect(width: u64, height: u64) -> Option<(u32, u32)> {
+    let (mut a, mut b) = (width, height);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let reduce = |v: u64| u32::try_from(v.checked_div(a)?).ok().filter(|&v| v != 0);
+    Some((reduce(width)?, reduce(height)?))
+}
+
 /// Part of a track that is to be shown, in nanoseconds of the presentation.
 #[derive(Clone, Copy)]
 pub(crate) struct Edit {
@@ -49,6 +88,9 @@ pub(crate) struct Track {
     pub width: u32,
     pub height: u32,
     pub rotation: u16,
+    pub mirrored: bool,
+    pub pixel_aspect: Option<(u32, u32)>,
+    pub dolby_vision: Option<DolbyVision>,
     pub duration: Option<i64>,
     pub edit: Option<Edit>,
 }
@@ -138,6 +180,23 @@ impl<R: Read + Seek> Container<R> {
         self.track.rotation
     }
 
+    /// Whether a player should swap left and right, before the rotation.
+    pub fn mirrored(&self) -> bool {
+        self.track.mirrored
+    }
+
+    /// Width and height of a pixel relative to each other, before rotation,
+    /// if the file has them. Otherwise see
+    /// [`Frame::pixel_aspect`](crate::Frame::pixel_aspect).
+    pub fn pixel_aspect(&self) -> Option<(u32, u32)> {
+        self.track.pixel_aspect
+    }
+
+    /// Kind of Dolby Vision, if the file says that the video has it.
+    pub fn dolby_vision(&self) -> Option<DolbyVision> {
+        self.track.dolby_vision
+    }
+
     /// Length of the video in nanoseconds, if known.
     pub fn duration(&self) -> Option<i64> {
         self.track.duration
@@ -215,5 +274,29 @@ impl<R: Read + Seek> Container<R> {
             }
             Format::Mkv(mkv) => mkv.seek(&mut self.src, time),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dolby_vision_record() {
+        // Profile 7 with two layers, level 6, compatible with Blu-ray.
+        let kind = DolbyVision::parse(&[1, 0, 7 << 1, 6 << 3 | 7, 6 << 4]).unwrap();
+        assert_eq!((kind.profile, kind.level), (7, 6));
+        assert_eq!((kind.compatibility, kind.enhancement_layer), (6, true));
+        assert_eq!(DolbyVision::parse(&[1, 0, 10]), None);
+    }
+
+    #[test]
+    fn shape_of_pixels() {
+        assert_eq!(pixel_aspect(1920 * 480, 1080 * 720), Some((32, 27)));
+        assert_eq!(pixel_aspect(5, 5), Some((1, 1)));
+        assert_eq!(pixel_aspect(0, 5), None);
+        assert_eq!(pixel_aspect(5, 0), None);
+        assert_eq!(pixel_aspect(0, 0), None);
+        assert_eq!(pixel_aspect(u64::MAX, 2), None);
     }
 }

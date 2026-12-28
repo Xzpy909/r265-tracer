@@ -1,8 +1,10 @@
 """Creates the files in tests/data.
 
-Usage: make_samples.py <directory with stress streams>
+Usage: make_samples.py <directory with stress streams> <directory with HM>
 
-Needs ffmpeg with libx265 and libde265-dec265. The pictures are synthetic
+Needs ffmpeg with libx265, libde265-dec265, MP4Box (GPAC) and the programs
+TAppEncoderStatic and TAppDecoderStatic of HM, the reference software (ITU-T
+H.265.2). The pictures are synthetic
 (ffmpeg's test sources). Expected results come from other decoders, never from
 r265-tracer: checksums.txt holds the number of frames and the FNV-1a hash of
 all their planes. Streams from x265 are decoded with FFmpeg and also carry an
@@ -41,6 +43,7 @@ X265 = {
     "hdr": (ZOOM, 6, "yuv422p10le", "bframes=2:keyint=3:min-keyint=3:open-gop=0:hdr10=1:"
             "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:max-cll=1000,400:"
             "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)"),
+    "fields": (MOTION, 6, "yuv420p", "interlace=bff:sar=14:bframes=2:keyint=50"),
     "yuv444": (ZOOM, 5, "yuv444p", "bframes=2:keyint=50"),
 }
 
@@ -53,6 +56,9 @@ FILES = {
     "clip_rotated.mov": [],
     "clip.mkv": [],
     "clip_live.mkv": ["-live", "1"],
+    # Wide pixels, turned and mirrored.
+    "clip_wide.mp4": ["-aspect", "2"],
+    "clip_wide.mkv": ["-aspect", "2"],
 }
 
 
@@ -114,6 +120,26 @@ def write_overshoot():
     return path
 
 
+def write_cross_depth(hm):
+    """Writes a stream with 12 bits for luma, 8 bits for chroma and
+    cross-component prediction, which FFmpeg and libde265 do not support.
+    Returns the pictures from HM's decoder.
+    """
+    video, output = pathlib.Path("/tmp/in.yuv"), pathlib.Path("/tmp/out.yuv")
+    video.write_bytes(run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x128:r=25",
+                          "-frames:v", "3", "-vf", "noise=alls=8:allf=t,format=yuv444p12le",
+                          "-f", "rawvideo", "-"))  # fmt: skip
+    path = DATA / "cross_depth.hevc"
+    run(hm / "bin/TAppEncoderStatic", "-c", hm / "cfg/encoder_lowdelay_P_main.cfg",
+        "-i", video, "-b", path, "-o", output, "-wdt", "128", "-hgt", "128", "-fr", "25",
+        "-f", "3", "--Profile=main_444_12", "--Level=4", "--InputBitDepth=12",
+        "--InternalBitDepth=12", "--InternalBitDepthC=8", "--InputChromaFormat=444",
+        "--ChromaFormatIDC=444", "--CrossComponentPrediction=1", "--QP=30",
+        "--SEIDecodedPictureHash=1")  # fmt: skip
+    run(hm / "bin/TAppDecoderStatic", "-b", path, "-o", output, "-d", "0")
+    return output.read_bytes()
+
+
 def write_files():
     """Writes the clip. A cut one starts at a picture that is no key frame."""
     clip = DATA / "clip.mp4"
@@ -125,7 +151,17 @@ def write_files():
     for name, arguments in FILES.items():
         if name != clip.name:
             rotate = ["-display_rotation", "270"] if "rotated" in name else []
+            if "wide" in name:
+                rotate = ["-display_rotation", "90", "-display_hflip"]
             run(*start, *rotate, "-i", clip, "-c", "copy", *arguments, *exact, DATA / name)
+    # Only the file claims to be Dolby Vision; the video has no metadata for it.
+    dolby = DATA / "clip_dolby.mp4"
+    raw = pathlib.Path("/tmp/clip.hevc")
+    run(*start, "-i", clip, "-c", "copy", raw)
+    run("MP4Box", "-add", f"{raw}:dvp=8.1:fps=25", "-new", dolby)
+    raw.unlink()
+    run(*start, "-i", dolby, "-c", "copy", "-strict", "unofficial", *exact,
+        dolby.with_suffix(".mkv"))  # fmt: skip
     run(*start, "-ss", "0.5", "-i", clip, "-c", "copy", *exact, DATA / "clip_cut.mp4")
 
 
@@ -163,6 +199,7 @@ def main():
         return True
 
     add(write_overshoot(), check=False)
+    lines.append(f"cross_depth 3 {fnv(write_cross_depth(pathlib.Path(sys.argv[2]))):016x}\n")
     for name, arguments in X265.items():
         path = DATA / f"{name}.hevc"
         path.write_bytes(encode(*arguments))

@@ -54,7 +54,7 @@ mod video;
 mod work;
 
 pub use bits::{split_annex_b, starts_key_frame};
-pub use container::{Container, Packet};
+pub use container::{Container, DolbyVision, Packet};
 pub use decoder::Decoder;
 pub use error::{Error, Result};
 pub use video::Video;
@@ -205,6 +205,24 @@ pub enum HashCheck {
     Mismatch,
 }
 
+/// How a picture relates to the frames of interlaced video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Scan {
+    /// A whole frame. The stream does not say that it is interlaced.
+    Frame,
+    /// A whole frame whose odd rows are shown first, counted from 1.
+    TopFieldFirst,
+    /// A whole frame whose even rows are shown first.
+    BottomFieldFirst,
+    /// Only the odd rows of a frame, so half of its height.
+    TopField,
+    /// Only the even rows of a frame.
+    BottomField,
+    /// The odd or the even rows of a frame; the stream does not say which.
+    Field,
+}
+
 /// A decoded picture, cropped to its conformance window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -238,6 +256,21 @@ pub struct Frame {
     /// HDR metadata, which apply from the key frame they come with up to the
     /// next one that starts anew.
     pub hdr: Hdr,
+    /// HDR10+ metadata for this picture: the message of SMPTE ST 2094-40 as it
+    /// stands in the stream, from the country code on.
+    pub hdr10_plus: Option<Vec<u8>>,
+    /// Dolby Vision metadata for this picture: the whole NAL unit (type 62) as
+    /// it stands in the stream. [`Container::dolby_vision`] tells the profile.
+    pub dolby_vision: Option<Vec<u8>>,
+    /// Closed captions that come with this picture (CTA-708 and CTA-608), as
+    /// groups of three bytes: `cc_data_pkt` in CTA-708. Captions are meant to
+    /// be read in the order of presentation.
+    pub captions: Vec<u8>,
     /// Position of 4:2:0 chroma samples (`chroma_sample_loc_type`, 0 to 5).
     pub chroma_location: u8,
+    /// Width and height of a pixel relative to each other, if the stream has
+    /// them. A player should give precedence to [`Container::pixel_aspect`].
+    pub pixel_aspect: Option<(u32, u32)>,
+    /// Whether the picture is a frame or a field.
+    pub scan: Scan,
 }

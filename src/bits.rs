@@ -69,11 +69,6 @@ impl<'a> BitReader<'a> {
         Ok(bit != 0)
     }
 
-    /// Number of whole bytes that have not been touched.
-    pub fn bytes_left(&self) -> usize {
-        self.data.len().saturating_sub(self.pos.div_ceil(8))
-    }
-
     /// Reads up to 32 bits, most significant first.
     pub fn bits(&mut self, n: u32) -> Result<u32> {
         debug_assert!(n <= 32);
