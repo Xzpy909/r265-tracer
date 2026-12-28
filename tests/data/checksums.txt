@@ -3,6 +3,7 @@ amp_rect 8 2115e2af1e17f98a
 b_frames 14 053529ccaaddd921
 cross_depth 3 1c908e57f7460609
 fields 6 5fe5651296c3eaf0
+gamut 6 aa34ae64bf0e8a6a
 hdr 6 8da0f29af1726b6f
 lossless 3 39c0644a6a57430b
 low_delay_p 8 f0ae88d782129c5c
@@ -11,6 +12,7 @@ open_gop 24 c7b54a2ae21f8715
 overshoot 2 ea7982a4d155f8d5
 refresh 40 1161fee551eb8b75
 slices 5 aa9720847695285e
+spatial 6 26759a11cdaff659
 stereo 6 182e1da715c111e5
 stress100027 4 9a93b01634da6577
 stress100131 5 2e375eebae238b7a
@@ -52,5 +54,6 @@ stress60 8 35ea0ca35a2c9be0
 stress61 8 e6ac4475d03bde01
 stress89 4 9673292fe44bbc47
 stress90 3 d015912e93936846
+switch 5 940c23bd6fd2906d
 weighted 10 98516019747cb93b
 yuv444 5 8a240b1c84c866d6

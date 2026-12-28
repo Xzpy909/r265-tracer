@@ -65,6 +65,17 @@ impl Vps {
         self.layers.iter().find(|layer| layer.id == id)
     }
 
+    /// Layers that are predicted from this one, directly or not, and itself.
+    pub fn dependents(&self, id: u8) -> Vec<u8> {
+        let mut found = vec![id];
+        for layer in &self.layers {
+            if layer.references.iter().any(|other| found.contains(&other.id)) {
+                found.push(layer.id);
+            }
+        }
+        found
+    }
+
     /// Whether the layers show different views.
     pub fn has_views(&self) -> bool {
         self.layers.iter().any(|layer| layer.view_order != 0)

@@ -84,6 +84,8 @@ pub(crate) struct Companion {
 pub(crate) struct RefPicture {
     pub sps: Arc<Sps>,
     pub poc: i32,
+    /// nuh_layer_id
+    pub layer: u8,
     /// Attached by the caller of the decoder.
     pub timestamp: Option<i64>,
     /// Whether decoding can start here.
@@ -113,6 +115,7 @@ impl RefPicture {
         RefPicture {
             sps: sps.clone(),
             poc,
+            layer: 0,
             timestamp: None,
             key: false,
             hdr: Hdr::default(),
@@ -175,6 +178,10 @@ impl RefPicture {
     pub fn band_rows(&self, c: usize, index: usize) -> Range<usize> {
         let log2 = self.band_height_log2(c);
         index << log2..((index + 1) << log2).min(self.plane_height(c))
+    }
+
+    pub fn band_count(&self) -> usize {
+        self.bands.len()
     }
 
     pub fn publish(&self, index: usize, band: Band) {
@@ -305,6 +312,7 @@ impl RefPicture {
             pixel_aspect: sps.vui.pixel_aspect,
             scan: self.info.scan(&sps.vui),
             eye: self.eye.get().copied(),
+            layer: self.layer,
             layers: layers.collect(),
         }
     }

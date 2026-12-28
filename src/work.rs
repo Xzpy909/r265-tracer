@@ -220,7 +220,7 @@ impl Drop for Work {
     }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
 /// Threads that decode one picture each.
 pub(crate) struct Pool {

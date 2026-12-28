@@ -2,6 +2,7 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
+use crate::interlayer::Conversions;
 use crate::layers::{LayerInfo, RepFormat, Vps};
 use crate::{ChromaFormat, ColorInfo};
 use std::sync::Arc;
@@ -323,6 +324,7 @@ impl Sps {
         } else {
             Self::parse_start(r)?
         };
+        let higher = layer.is_some();
         // Layers that depend on others take the format from the VPS.
         let layer = layer.filter(|(_, layer)| short || !layer.references.is_empty());
         let mut format = layer.map(|(_, layer)| layer.rep_format);
@@ -424,7 +426,8 @@ impl Sps {
                 tools = SpsTools::parse(r)?;
             }
             // Bit 4 is the screen content extension; it changes the CU syntax.
-            if other_extensions & 0b001_0000 != 0 {
+            // No profile has it in higher layers, where the bit is reserved.
+            if !higher && other_extensions & 0b001_0000 != 0 {
                 return Err(Error::Unsupported("screen content coding"));
             }
             if nal_layer != 0 && other_extensions & 0b010_0000 != 0 {
@@ -741,16 +744,15 @@ impl PpsTools {
 struct PpsLayers {
     poc_reset_info: bool,
     scaling_layer: Option<u8>,
-    maps_layers: bool,
+    conversions: Conversions,
 }
 
 impl PpsLayers {
     fn parse(r: &mut BitReader) -> Result<PpsLayers> {
         let poc_reset_info = r.flag()?;
         let scaling_layer = if r.flag()? { Some(r.bits(6)? as u8) } else { None };
-        // The rest of the extension is only read as far as this.
-        let maps_layers = r.ue()? > 0 || r.flag()?;
-        Ok(PpsLayers { poc_reset_info, scaling_layer, maps_layers })
+        let conversions = Conversions::parse(r)?;
+        Ok(PpsLayers { poc_reset_info, scaling_layer, conversions })
     }
 }
 
@@ -791,7 +793,7 @@ pub(crate) struct Pps {
     /// Slice headers can reset the POC.
     pub poc_reset_info: bool,
     /// Lower layers need to be converted before they can be referred to.
-    pub maps_layers: bool,
+    pub conversions: Conversions,
     pub slice_header_extension: bool,
     pub tools: PpsTools,
 }
@@ -804,6 +806,11 @@ impl Pps {
 
     /// `data` is the unescaped NAL unit without its two header bytes.
     pub fn parse(data: &[u8]) -> Result<Pps> {
+        Self::parse_layer(data, 0)
+    }
+
+    /// Reads a set for a picture of a layer.
+    pub fn parse_layer(data: &[u8], layer: u8) -> Result<Pps> {
         let r = &mut BitReader::new(data);
         let id = r.ue_max(63, "PPS id")?;
         let sps_id = r.ue_max(15, "SPS id")?;
@@ -880,7 +887,7 @@ impl Pps {
                 // Without higher layers, it does not matter if this is damaged.
                 layers = PpsLayers::parse(r).unwrap_or_default();
             }
-            if other_extensions & 0b001_0000 != 0 {
+            if layer == 0 && other_extensions & 0b001_0000 != 0 {
                 return Err(Error::Unsupported("screen content coding"));
             }
         }
@@ -916,7 +923,7 @@ impl Pps {
             scaling,
             scaling_layer: layers.scaling_layer,
             poc_reset_info: layers.poc_reset_info,
-            maps_layers: layers.maps_layers,
+            conversions: layers.conversions,
             slice_header_extension,
             tools,
         })

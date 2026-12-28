@@ -39,6 +39,7 @@ mod flv;
 mod hash;
 mod inflate;
 mod inter;
+mod interlayer;
 mod intra;
 mod layers;
 mod mkv;
@@ -46,6 +47,7 @@ mod motion;
 mod mp4;
 mod params;
 mod picture;
+mod poc;
 mod reference;
 mod residual;
 mod sao;
@@ -294,6 +296,11 @@ pub struct Frame {
     /// Eye that the picture is for, if this is stereo video and the stream
     /// says so.
     pub eye: Option<Eye>,
+    /// Number of the layer that the picture belongs to (`nuh_layer_id`). The
+    /// main picture is that of the base layer, 0. Only if there is none for
+    /// this time and [`Options::layers`] is on, another layer takes its place:
+    /// scalable streams can change to another size that way.
+    pub layer: u8,
     /// Pictures of other layers for the same time, if [`Options::layers`] is
     /// on. The layers of these frames are empty.
     pub layers: Vec<Layer>,
