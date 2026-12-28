@@ -2,7 +2,9 @@
 
 use crate::container::{pixel_aspect, Config, DolbyVision, Packet, Track};
 use crate::error::{Error, Result};
+use crate::inflate::inflate;
 use crate::source::Source;
+use std::collections::VecDeque;
 use std::io::{Read, Seek};
 
 const EBML: u32 = 0x1a45_dfa3;
@@ -21,12 +23,35 @@ const REFERENCE_BLOCK: u32 = 0xfb;
 /// Largest index or header element that is read into memory.
 const MAX_ELEMENT: u64 = 1 << 28;
 
+/// Largest coded picture.
+const MAX_PICTURE: usize = 1 << 26;
+
+/// How packets are compressed.
+#[derive(Debug, PartialEq)]
+enum Coding {
+    /// These bytes have been removed from the start of each one.
+    Prefix(Vec<u8>),
+    Zlib,
+}
+
+impl Coding {
+    fn undo(&self, data: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Coding::Prefix(prefix) => Ok([prefix, data].concat()),
+            Coding::Zlib => inflate(data, MAX_PICTURE),
+        }
+    }
+}
+
 pub(crate) struct Mkv {
     track: u64,
     /// Nanoseconds per tick (TimestampScale).
     scale: i64,
-    /// Bytes that have been removed from the start of each packet.
-    prefix: Vec<u8>,
+    coding: Coding,
+    /// Nanoseconds from one picture to the next in a block with several.
+    step: i64,
+    /// Pictures from a block with several that have not been handed out.
+    laced: VecDeque<Packet>,
     first_cluster: u64,
     /// Time in nanoseconds of key frames and position of their clusters, in
     /// increasing order. Built when it is needed if the file has none.
@@ -161,7 +186,7 @@ pub(crate) fn open<R: Read + Seek>(src: &mut Source<R>) -> Result<(Mkv, Track)> 
         }
     }
     let tracks = tracks.ok_or(Error::Invalid("Matroska file without tracks"))?;
-    let (number, prefix, mut track) = video_track(&tracks)?;
+    let VideoTrack { number, coding, step, mut track } = video_track(&tracks)?;
     // Ticks are integers in blocks but not here. The cast saturates.
     track.duration = duration.map(|d| (d * scale as f64) as i64);
 
@@ -174,7 +199,9 @@ pub(crate) fn open<R: Read + Seek>(src: &mut Source<R>) -> Result<(Mkv, Track)> 
     let mkv = Mkv {
         track: number,
         scale,
-        prefix,
+        coding,
+        step,
+        laced: VecDeque::new(),
         first_cluster,
         keys: Some(keys).filter(|k| !k.is_empty()),
         cluster: (0, first_cluster),
@@ -217,8 +244,16 @@ fn cue_point(data: &[u8], track: u64) -> Option<(i64, u64)> {
     Some((time?, position?))
 }
 
-/// Finds the H.265 track. Returns its number and the common start of packets.
-fn video_track(tracks: &[u8]) -> Result<(u64, Vec<u8>, Track)> {
+struct VideoTrack {
+    number: u64,
+    coding: Coding,
+    /// Nanoseconds per picture, or 0 if unknown.
+    step: i64,
+    track: Track,
+}
+
+/// Finds the H.265 track.
+fn video_track(tracks: &[u8]) -> Result<VideoTrack> {
     let mut problem = Error::Unsupported("file without H.265 video");
     let mut best = None;
     for (id, entry) in elements(tracks) {
@@ -232,7 +267,9 @@ fn video_track(tracks: &[u8]) -> Result<(u64, Vec<u8>, Track)> {
         let track = || -> Result<_> {
             let number = find(0xd7).map(uint).ok_or(Error::Invalid("Matroska track"))?;
             let config = find(0x63a2).ok_or(Error::Invalid("Matroska track"))?;
-            let prefix = content_encodings(find(0x6d80).unwrap_or_default())?;
+            let (coding, all) = content_encodings(find(0x6d80).unwrap_or_default())?;
+            let config = if all { coding.undo(config)? } else { config.to_vec() };
+            let step = find(0x23_e383).map_or(0, |v| i64::try_from(uint(v)).unwrap_or(0));
             let video = find(0xe0).unwrap_or_default();
             let size = |wanted| {
                 elements(video).find(|(id, _)| *id == wanted).map_or(0, |e| uint(e.1) as u32)
@@ -240,7 +277,7 @@ fn video_track(tracks: &[u8]) -> Result<(u64, Vec<u8>, Track)> {
             let projection = elements(video).find(|(id, _)| *id == 0x7670).map_or(&[][..], |e| e.1);
             let (rotation, mirrored) = orientation(projection);
             let track = Track {
-                config: Config::parse(config)?,
+                config: Config::parse(&config)?,
                 width: size(0xb0),
                 height: size(0xba),
                 rotation,
@@ -249,8 +286,9 @@ fn video_track(tracks: &[u8]) -> Result<(u64, Vec<u8>, Track)> {
                 dolby_vision: dolby_vision(entry),
                 duration: None,
                 edit: None,
+                origin: 0,
             };
-            Ok((number, prefix, track))
+            Ok(VideoTrack { number, coding, step, track })
         };
         match track() {
             Ok(track) => {
@@ -308,25 +346,78 @@ fn dolby_vision(entry: &[u8]) -> Option<DolbyVision> {
     })
 }
 
-/// ContentEncodings: only the removal of a common prefix is supported.
-fn content_encodings(data: &[u8]) -> Result<Vec<u8>> {
-    let mut prefix = Vec::new();
-    for (_, encoding) in elements(data) {
+/// Reads ContentEncodings. Also returns whether the compression applies to the
+/// decoder configuration as well.
+fn content_encodings(data: &[u8]) -> Result<(Coding, bool)> {
+    let mut coding = Coding::Prefix(Vec::new());
+    let mut scope = 1;
+    for (count, (_, encoding)) in elements(data).enumerate() {
+        if count > 0 {
+            return Err(Error::Unsupported("Matroska track compressed twice"));
+        }
         for (id, body) in elements(encoding) {
             match id {
                 0x5034 => {
                     let find = |wanted| elements(body).find(|(id, _)| *id == wanted).map(|e| e.1);
-                    if find(0x4254).map_or(0, uint) != 3 {
-                        return Err(Error::Unsupported("compressed Matroska track"));
-                    }
-                    prefix = find(0x4255).unwrap_or_default().to_vec();
+                    coding = match find(0x4254).map_or(0, uint) {
+                        0 => Coding::Zlib,
+                        3 => Coding::Prefix(find(0x4255).unwrap_or_default().to_vec()),
+                        _ => return Err(Error::Unsupported("compressed Matroska track")),
+                    };
                 }
+                0x5032 => scope = uint(body),
                 0x5035 => return Err(Error::Unsupported("encrypted video")),
                 _ => {}
             }
         }
     }
-    Ok(prefix)
+    Ok((coding, scope & 2 != 0))
+}
+
+/// Splits the data of a block with several pictures (lacing).
+fn split_lace(kind: u8, mut data: &[u8]) -> Result<Vec<&[u8]>> {
+    let (&count, rest) = data.split_first().ok_or(Error::Truncated)?;
+    data = rest;
+    let count = count as usize + 1;
+    // Sizes of all but the last one.
+    let mut sizes = Vec::with_capacity(count);
+    match kind {
+        1 => {
+            for _ in 1..count {
+                let mut size = 0;
+                loop {
+                    let (&byte, rest) = data.split_first().ok_or(Error::Truncated)?;
+                    data = rest;
+                    size += byte as usize;
+                    if byte != 255 {
+                        break;
+                    }
+                }
+                sizes.push(size);
+            }
+        }
+        2 => sizes.resize(count - 1, data.len() / count),
+        _ => {
+            for _ in 1..count {
+                let before = data.len();
+                let mut size = variable_number(&mut data)? as i64;
+                if let Some(&last) = sizes.last() {
+                    // The difference to the size before, around the middle.
+                    let bits = 7 * (before - data.len()) as u32 - 1;
+                    size = last as i64 + size - ((1 << bits) - 1);
+                }
+                sizes.push(usize::try_from(size).map_err(|_| Error::Invalid("Matroska lace"))?);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(count);
+    for size in sizes {
+        let picture = data.get(..size).ok_or(Error::Truncated)?;
+        data = &data[size..];
+        out.push(picture);
+    }
+    out.push(data);
+    Ok(out)
 }
 
 /// A block of the track without its data.
@@ -334,6 +425,8 @@ struct BlockHeader {
     /// Time relative to the cluster, in ticks.
     time: i16,
     key: bool,
+    /// Kind of lacing, or 0 for a single picture.
+    lacing: u8,
 }
 
 impl Mkv {
@@ -345,23 +438,34 @@ impl Mkv {
         }
         let [a, b, flags, rest @ ..] = *data else { return Err(Error::Truncated) };
         *data = rest;
-        if flags & 6 != 0 {
-            return Err(Error::Unsupported("several pictures in one Matroska block"));
-        }
-        Ok(Some(BlockHeader { time: i16::from_be_bytes([*a, *b]), key: flags & 0x80 != 0 }))
+        Ok(Some(BlockHeader {
+            time: i16::from_be_bytes([*a, *b]),
+            key: flags & 0x80 != 0,
+            lacing: flags >> 1 & 3,
+        }))
     }
 
     fn time(&self, header: &BlockHeader) -> i64 {
         self.cluster.0.saturating_add(header.time as i64).saturating_mul(self.scale)
     }
 
-    fn packet(&self, mut data: &[u8], group_key: Option<bool>) -> Result<Option<Packet>> {
+    fn packet(&mut self, mut data: &[u8], group_key: Option<bool>) -> Result<Option<Packet>> {
         let Some(header) = self.block_header(&mut data)? else { return Ok(None) };
-        let data = [&self.prefix, data].concat();
-        Ok(Some(Packet::new(data, self.time(&header), group_key.unwrap_or(header.key))))
+        let (time, key) = (self.time(&header), group_key.unwrap_or(header.key));
+        if header.lacing == 0 {
+            return Ok(Some(Packet::new(self.coding.undo(data)?, time, key)));
+        }
+        for (n, data) in split_lace(header.lacing, data)?.into_iter().enumerate() {
+            let time = time.saturating_add(self.step.saturating_mul(n as i64));
+            self.laced.push_back(Packet::new(self.coding.undo(data)?, time, key && n == 0));
+        }
+        Ok(self.laced.pop_front())
     }
 
     pub fn next_packet<R: Read + Seek>(&mut self, src: &mut Source<R>) -> Result<Option<Packet>> {
+        if let Some(packet) = self.laced.pop_front() {
+            return Ok(Some(packet));
+        }
         while src.left() > 0 {
             let start = src.pos();
             match self.element(src, false) {
@@ -430,6 +534,7 @@ impl Mkv {
     /// Goes to the cluster of the last key frame at or before `time`, or else
     /// to the first cluster. Returns when that key frame is shown.
     pub fn seek<R: Read + Seek>(&mut self, src: &mut Source<R>, time: i64) -> Result<Option<i64>> {
+        self.laced.clear();
         loop {
             let from_file = self.keys.is_some();
             if !from_file {
@@ -495,17 +600,21 @@ mod tests {
         // ContentEncoding, ContentCompression, header removal, the bytes 7 and 8.
         let strip =
             [0x62, 0x40, 0x8c, 0x50, 0x34, 0x89, 0x42, 0x54, 0x81, 3, 0x42, 0x55, 0x82, 7, 8];
-        assert_eq!(content_encodings(&strip), Ok(vec![7, 8]));
-        let zlib = [0x62, 0x40, 0x87, 0x50, 0x34, 0x84, 0x42, 0x54, 0x81, 0];
-        assert!(matches!(content_encodings(&zlib), Err(Error::Unsupported(_))));
+        assert_eq!(content_encodings(&strip), Ok((Coding::Prefix(vec![7, 8]), false)));
+        let mut other = [0x62, 0x40, 0x87, 0x50, 0x34, 0x84, 0x42, 0x54, 0x81, 0];
+        assert_eq!(content_encodings(&other), Ok((Coding::Zlib, false)));
+        other[9] = 2;
+        assert!(matches!(content_encodings(&other), Err(Error::Unsupported(_))));
     }
 
     #[test]
     fn blocks_in_groups_and_out() {
-        let mkv = Mkv {
+        let mut mkv = Mkv {
             track: 1,
             scale: 1000,
-            prefix: vec![9],
+            coding: Coding::Prefix(vec![9]),
+            step: 1000,
+            laced: VecDeque::new(),
             first_cluster: 0,
             keys: None,
             cluster: (100, 0),
@@ -514,6 +623,19 @@ mod tests {
         assert_eq!(mkv.packet(&[0x81, 0xff, 0xfe, 0x80, 5, 6], None), expected(true));
         assert_eq!(mkv.packet(&[0x81, 0xff, 0xfe, 0x80, 5, 6], Some(false)), expected(false));
         assert_eq!(mkv.packet(&[0x82, 0xff, 0xfe, 0x80, 5, 6], None), Ok(None));
-        assert!(mkv.packet(&[0x81, 0xff, 0xfe, 0x82, 5, 6], None).is_err());
+        // Two pictures in one block.
+        let first = Ok(Some(Packet::new(vec![9, 5], 98_000, true)));
+        assert_eq!(mkv.packet(&[0x81, 0xff, 0xfe, 0x84, 1, 5, 6], None), first);
+        assert_eq!(mkv.laced, [Packet::new(vec![9, 6], 99_000, false)]);
+    }
+
+    #[test]
+    fn laces() {
+        let expected = Ok(vec![&[1; 2][..], &[2; 1], &[3; 3]]);
+        assert_eq!(split_lace(1, &[2, 2, 1, 1, 1, 2, 3, 3, 3]), expected);
+        // The second size is 1 less than the first.
+        assert_eq!(split_lace(3, &[2, 0x82, 0xbe, 1, 1, 2, 3, 3, 3]), expected);
+        assert_eq!(split_lace(2, &[1, 5, 6]), Ok(vec![&[5][..], &[6]]));
+        assert_eq!(split_lace(1, &[1, 9, 5]), Err(Error::Truncated));
     }
 }

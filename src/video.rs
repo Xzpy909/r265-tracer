@@ -4,7 +4,8 @@ use crate::error::{Error, Result};
 use crate::{Frame, Options};
 use std::io::{Read, Seek};
 
-/// Decodes the H.265 track of an MP4, MOV, MKV or WebM file.
+/// Decodes the H.265 track of a file. [`Container`] says which
+/// formats there are.
 ///
 /// ```no_run
 /// let file = std::fs::File::open("video.mp4").unwrap();
@@ -33,8 +34,14 @@ pub struct Video<R> {
 impl<R: Read + Seek> Video<R> {
     /// Opens a file. The format is recognized by its contents.
     pub fn open(reader: R, options: Options) -> Result<Video<R>> {
+        Self::new(Container::open(reader)?, options)
+    }
+
+    /// Decodes a file that has been opened already, for example with
+    /// [`Container::open_segment`].
+    pub fn new(container: Container<R>, options: Options) -> Result<Video<R>> {
         let mut video = Video {
-            container: Container::open(reader)?,
+            container,
             decoder: Decoder::new(options),
             target: None,
             nearest: None,
@@ -119,6 +126,9 @@ impl<R: Read + Seek> Video<R> {
     /// nearer to the target, and none refers to it.
     fn is_superfluous(&mut self, packet: &Packet) -> bool {
         let time = packet.timestamp;
+        if packet.restart {
+            self.nearest = None;
+        }
         if !self.target.is_some_and(|target| time <= target) || !self.container.is_shown(time) {
             return false;
         }
@@ -137,6 +147,9 @@ impl<R: Read + Seek> Video<R> {
             Ok(Some(packet)) => {
                 if self.is_superfluous(&packet) {
                     return Ok(());
+                }
+                if packet.restart {
+                    self.decoder.flush();
                 }
                 self.decoder.set_timestamp(Some(packet.timestamp));
                 for nal in packet.nals() {

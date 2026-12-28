@@ -3,7 +3,7 @@
 Usage: make_samples.py <directory with stress streams> <directory with HM>
        <directory with HTM>
 
-Needs ffmpeg with libx265, libde265-dec265, MP4Box (GPAC) and the programs
+Needs ffmpeg with libx265, libde265-dec265, MP4Box (GPAC), mkvmerge and the programs
 TAppEncoderStatic and TAppDecoderStatic of HM, the reference software (ITU-T
 H.265.2), as well as TAppEncoderStatic of HTM, built with HEVC_EXT=1. FFmpeg
 must be recent enough for the alpha channel in H.265 (FFmpeg 9 is). The pictures are synthetic
@@ -61,6 +61,12 @@ FILES = {
     # Wide pixels, turned and mirrored.
     "clip_wide.mp4": ["-aspect", "2"],
     "clip_wide.mkv": ["-aspect", "2"],
+    "clip.ts": [],
+    "clip.m2ts": [],
+    "clip.flv": [],
+    # AVI files hold NAL units with start codes or with lengths.
+    "clip.avi": ["-bsf:v", "hevc_mp4toannexb", "-r", "25"],
+    "clip_lengths.avi": ["-r", "25"],
 }
 
 
@@ -212,7 +218,22 @@ def write_files():
             rotate = ["-display_rotation", "270"] if "rotated" in name else []
             if "wide" in name:
                 rotate = ["-display_rotation", "90", "-display_hflip"]
+            if name.endswith(".avi"):
+                rotate = ["-r", "25"]
             run(*start, *rotate, "-i", clip, "-c", "copy", *arguments, *exact, DATA / name)
+    run("mkvmerge", "-q", "--deterministic", "1", "--no-date", "-o", DATA / "clip_zlib.mkv",
+        "--compression", "0:zlib", clip)  # fmt: skip
+    # Frames 7 to 11 and then 1 to 7, after a gap of one frame.
+    parts = DATA / "clip_parts.mp4"
+    parts.write_bytes(clip.read_bytes())
+    run("MP4Box", "-edits", "1=re0-0.04e0.04-0.2,0.36e0.24-0.28,0.12", parts)
+    work = pathlib.Path("/tmp/segments")
+    work.mkdir(exist_ok=True)
+    run(*start, "-i", clip, "-c", "copy", *exact, "-f", "hls", "-hls_time", "0.3",
+        "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+        "-hls_segment_filename", work / "%d.m4s", work / "list.m3u8")  # fmt: skip
+    (DATA / "clip_init.mp4").write_bytes((work / "init.mp4").read_bytes())
+    (DATA / "clip_segment.m4s").write_bytes((work / "1.m4s").read_bytes())
     # Only the file claims to be Dolby Vision; the video has no metadata for it.
     dolby = DATA / "clip_dolby.mp4"
     raw = pathlib.Path("/tmp/clip.hevc")
