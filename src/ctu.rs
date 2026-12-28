@@ -1107,7 +1107,8 @@ impl<'a> SliceDecoder<'a> {
         if luma_scale != 0 {
             let depths = (self.sps.bit_depth_luma, bit_depth);
             for (d, &luma) in coeffs.iter_mut().zip(&self.luma_residual) {
-                *d += ((luma_scale as i64 * luma as i64) << depths.1 >> depths.0 >> 3) as i32;
+                let luma = (luma as i64) << depths.1 >> depths.0;
+                *d += ((luma_scale as i64 * luma) >> 3) as i32;
             }
         }
         if is_luma && self.pps.tools.cross_component {
