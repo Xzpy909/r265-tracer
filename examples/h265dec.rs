@@ -1,5 +1,5 @@
-//! Decodes H.265 video from a raw stream or an MP4, MOV, MKV or WebM file to
-//! planar samples.
+//! Decodes H.265 video from a raw stream or a file (MP4, MOV, MKV, WebM,
+//! MPEG-TS, AVI or FLV) to planar samples.
 //!
 //! `cargo run --release --example h265dec -- input.mp4 [output.yuv]`
 //!

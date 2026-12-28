@@ -1,6 +1,6 @@
 //! MP4 and MOV files (ISO/IEC 14496-12 and 14496-15), fragmented ones too.
 
-use crate::container::{pixel_aspect, Config, DolbyVision, Edit, Packet, Track};
+use crate::container::{pixel_aspect, Config, DolbyVision, Edit, Packet, Track, FIRST_SHOWN};
 use crate::error::{Error, Result};
 use crate::source::Source;
 use std::io::{Read, Seek};
@@ -9,6 +9,8 @@ use std::io::{Read, Seek};
 /// pictures per second this is a week.
 const MAX_SAMPLES: usize = 1 << 25;
 const MAX_INDEX_BYTES: u64 = 1 << 30;
+/// Most parts that a video can be cut into, since each one costs time.
+const MAX_PARTS: usize = 1000;
 
 struct Sample {
     offset: u64,
@@ -20,8 +22,34 @@ struct Sample {
 
 pub(crate) struct Mp4 {
     samples: Vec<Sample>,
+    parts: Vec<Part>,
+    /// Current part, and the next sample in it.
+    part: usize,
     next: usize,
+}
+
+/// Samples to be decoded one after the other.
+struct Part {
+    first: usize,
+    /// Sample behind the last one.
+    end: usize,
     clock: Clock,
+    /// How long the part is to be shown, if there are several.
+    length: Option<i64>,
+}
+
+impl Part {
+    /// Time for the picture of a sample.
+    fn timestamp(&self, sample: &Sample, index: usize) -> i64 {
+        let time = self.clock.nanoseconds(sample.time);
+        match self.length {
+            // The same time may belong to a picture of another part.
+            Some(length) if !(0..length).contains(&(time.saturating_sub(self.clock.delay))) => {
+                i64::MIN + index as i64
+            }
+            _ => time,
+        }
+    }
 }
 
 /// Conversion of the time units of a track to nanoseconds.
@@ -128,18 +156,80 @@ struct Fragments {
     last_duration: Option<u32>,
 }
 
-/// A track that is ready to be read.
-type Opened = (Mp4, Track, Fragments);
+/// A track whose samples may not all be known yet.
+struct Opened {
+    samples: Vec<Sample>,
+    clock: Clock,
+    parts: Vec<Cut>,
+    track: Track,
+    fragments: Fragments,
+}
+
+/// One of several parts of the track that are shown one after the other.
+struct Cut {
+    clock: Clock,
+    /// In nanoseconds.
+    length: i64,
+}
 
 /// Whether the first bytes of a file look like this format.
 pub(crate) fn detect(start: &[u8; 12]) -> bool {
-    let kinds: [&[u8; 4]; 8] =
-        [b"ftyp", b"moov", b"styp", b"mdat", b"free", b"skip", b"wide", b"pnot"];
+    let kinds: [&[u8; 4]; 12] = [
+        b"ftyp", b"moov", b"styp", b"mdat", b"free", b"skip", b"wide", b"pnot", b"moof", b"sidx",
+        b"emsg", b"prft",
+    ];
     kinds.iter().any(|kind| start[4..8] == kind[..])
 }
 
-pub(crate) fn open<R: Read + Seek>(src: &mut Source<R>) -> Result<(Mp4, Track)> {
-    let mut opened: Option<Opened> = None;
+/// Opens a file. The index can come from another one, `start`, if this is only
+/// a segment of a video.
+pub(crate) fn open<R: Read + Seek>(
+    src: &mut Source<R>,
+    start: Option<&[u8]>,
+) -> Result<(Mp4, Track)> {
+    let mut opened = None;
+    if let Some(start) = start {
+        scan(&mut Source::new(std::io::Cursor::new(start))?, &mut opened)?;
+        if let Some(opened) = &mut opened {
+            // Samples in that file are not in this one.
+            opened.samples.clear();
+        }
+    }
+    let is_segment = scan(src, &mut opened)?;
+    let Some(Opened { samples, clock, parts, mut track, fragments }) = opened else {
+        return Err(match is_segment {
+            true => Error::Unsupported("segment without the start of the video"),
+            false => Error::Invalid("MP4 file without an index"),
+        });
+    };
+    // The header only counts what comes before the fragments.
+    if let (Some(duration), true) = (fragments.last_duration, parts.is_empty()) {
+        let last = samples.iter().map(|s| s.time).max();
+        track.duration = last.map(|time| clock.nanoseconds(time.saturating_add(duration as i64)));
+    }
+    let mut parts: Vec<_> = parts.iter().filter_map(|cut| cut.find(&samples)).collect();
+    if parts.is_empty() {
+        parts.push(Part { first: 0, end: samples.len(), clock, length: None });
+    }
+    let next = parts[0].first;
+    Ok((Mp4 { samples, parts, part: 0, next }, track))
+}
+
+impl Cut {
+    /// Finds the samples to be decoded. `None` if there is nothing to show.
+    fn find(&self, samples: &[Sample]) -> Option<Part> {
+        let part = Part { first: 0, end: 0, clock: self.clock, length: Some(self.length) };
+        let shown = |s: &Sample| part.timestamp(s, 0) >= FIRST_SHOWN;
+        let end = samples.iter().rposition(shown)? + 1;
+        let start = |s: &Sample| s.key && s.time <= self.clock.start;
+        let first = samples[..end].iter().rposition(start).unwrap_or(0);
+        Some(Part { first, end, ..part })
+    }
+}
+
+/// Reads the boxes of a file. Returns whether there are any fragments.
+fn scan<R: Read + Seek>(src: &mut Source<R>, opened: &mut Option<Opened>) -> Result<bool> {
+    let mut any_fragment = false;
     while src.left() >= 8 {
         let start = src.pos();
         let header: [u8; 8] = src.array()?;
@@ -159,21 +249,17 @@ pub(crate) fn open<R: Read + Seek>(src: &mut Source<R>) -> Result<(Mp4, Track)> 
             return Err(Error::TooLarge);
         }
         if kind == b"moov" && opened.is_none() {
-            opened = Some(movie(&src.bytes(body)?, src.len())?);
-        } else if let (b"moof", Some((mp4, _, fragments))) = (kind, &mut opened) {
-            // A damaged fragment does not affect the others.
-            let _ = fragment(&src.bytes(body)?, start, src.len(), fragments, &mut mp4.samples);
+            *opened = Some(movie(&src.bytes(body)?, src.len())?);
+        } else if kind == b"moof" {
+            any_fragment = true;
+            if let Some(Opened { fragments, samples, .. }) = opened {
+                // A damaged fragment does not affect the others.
+                let _ = fragment(&src.bytes(body)?, start, src.len(), fragments, samples);
+            }
         }
         src.seek(start + size)?;
     }
-    let (mp4, mut track, fragments) = opened.ok_or(Error::Invalid("MP4 file without an index"))?;
-    // The header only counts what comes before the fragments.
-    if let Some(duration) = fragments.last_duration {
-        let last = mp4.samples.iter().map(|s| s.time).max();
-        track.duration =
-            last.map(|time| mp4.clock.nanoseconds(time.saturating_add(duration as i64)));
-    }
-    Ok((mp4, track))
+    Ok(any_fragment)
 }
 
 /// Reads moov.
@@ -214,12 +300,16 @@ fn read_track(trak: &[u8], moov: &[u8], file_len: u64) -> Result<Option<(bool, O
 
     let mut clock = Clock { timescale, start: 0, delay: 0 };
     let mut edit = None;
+    let mut parts = Vec::new();
     if let Some(list) = child(trak, b"edts").and_then(|b| child(b, b"elst")) {
-        edit = edit_list(list, movie_timescale, &mut clock)?;
+        (edit, parts) = edit_list(list, movie_timescale, &mut clock)?;
     }
     let mut duration = duration.map(|d| to_nanoseconds(d as i128, timescale));
     if let Some(Edit { end: Some(end), .. }) = edit {
         duration = Some(end);
+    }
+    if let Some(cut) = parts.last() {
+        duration = Some(cut.clock.delay.saturating_add(cut.length));
     }
     let track = Track {
         config: description.config,
@@ -231,6 +321,7 @@ fn read_track(trak: &[u8], moov: &[u8], file_len: u64) -> Result<Option<(bool, O
         dolby_vision: description.dolby_vision,
         duration,
         edit,
+        origin: 0,
     };
 
     let mut defaults = Defaults::default();
@@ -246,7 +337,7 @@ fn read_track(trak: &[u8], moov: &[u8], file_len: u64) -> Result<Option<(bool, O
     }
     let (samples, time) = sample_table(table, file_len)?;
     let fragments = Fragments { track_id: header.id, defaults, time, last_duration: None };
-    Ok(Some((header.enabled, (Mp4 { samples, next: 0, clock }, track, fragments))))
+    Ok(Some((header.enabled, Opened { samples, clock, parts, track, fragments })))
 }
 
 /// Timescale and duration of mvhd or mdhd.
@@ -335,31 +426,46 @@ fn sample_description(data: &[u8]) -> Result<Option<Description>> {
     Ok(None)
 }
 
-/// Reads elst: an optional delay and the part of the track to present. If
-/// there are several parts, everything from the first one on counts.
-fn edit_list(data: &[u8], movie_timescale: u32, clock: &mut Clock) -> Result<Option<Edit>> {
+/// Reads elst: gaps and parts of the track to present. A single part becomes an
+/// [`Edit`]; the list of parts is empty then.
+fn edit_list(
+    data: &[u8],
+    movie_timescale: u32,
+    clock: &mut Clock,
+) -> Result<(Option<Edit>, Vec<Cut>)> {
     let mut f = Fields(data);
     let size = if f.version()?.0 == 1 { 8 } else { 4 };
-    let mut delay = 0i128;
-    let mut part = None;
+    let convert = |time: i128| to_nanoseconds(time, movie_timescale);
+    // Time since the start of the presentation, and the parts with that time.
+    let mut now = 0i128;
+    let mut parts = Vec::new();
     for entry in f.table(2 * size + 4)? {
         let mut f = Fields(entry);
         let duration = f.uint(size)?;
         let time = f.uint(size)?;
         let time = if size == 8 { time as i64 } else { time as u32 as i32 as i64 };
-        if part.is_some() {
-            part = part.map(|(time, _)| (time, 0));
-        } else if time < 0 {
-            delay += duration as i128;
-        } else {
-            part = Some((time, duration));
+        // The rate 0 holds a picture, which stays on the screen in a gap, too.
+        if time >= 0 && (f.uint(4)? != 0 || parts.is_empty()) {
+            parts.push((now, time, duration));
         }
+        now += duration as i128;
     }
-    let Some((time, duration)) = part else { return Ok(None) };
-    clock.start = time;
-    clock.delay = to_nanoseconds(delay, movie_timescale);
-    let end = (duration != 0).then(|| to_nanoseconds(delay + duration as i128, movie_timescale));
-    Ok(Some(Edit { start: clock.delay, end }))
+    let Some(&(delay, start, duration)) = parts.first() else { return Ok((None, Vec::new())) };
+    *clock = Clock { start, delay: convert(delay), ..*clock };
+    if parts.len() == 1 {
+        let end = (duration != 0).then(|| convert(delay + duration as i128));
+        return Ok((Some(Edit { start: clock.delay, end }), Vec::new()));
+    }
+    if parts.len() > MAX_PARTS {
+        // Show everything from the first part on.
+        return Ok((Some(Edit { start: clock.delay, end: None }), Vec::new()));
+    }
+    let cut = |&(delay, start, duration): &(i128, i64, u64)| Cut {
+        clock: Clock { start, delay: convert(delay), ..*clock },
+        length: if duration == 0 { i64::MAX } else { convert(duration as i128) },
+    };
+    let cuts = parts.iter().map(cut).collect();
+    Ok((None, cuts))
 }
 
 /// Combines the tables of stbl. Returns the samples and the decoding time
@@ -541,21 +647,32 @@ fn fragment(
 
 impl Mp4 {
     pub fn next_packet<R: Read + Seek>(&mut self, src: &mut Source<R>) -> Result<Option<Packet>> {
+        let mut restart = false;
+        if self.next >= self.parts[self.part].end {
+            let Some(part) = self.parts.get(self.part + 1) else { return Ok(None) };
+            self.part += 1;
+            self.next = part.first;
+            restart = true;
+        }
         let Some(sample) = self.samples.get(self.next) else { return Ok(None) };
+        let timestamp = self.parts[self.part].timestamp(sample, self.next);
         self.next += 1;
         if sample.offset > src.len() {
             return Err(Error::Truncated);
         }
         src.seek(sample.offset)?;
         let data = src.bytes(sample.size as u64)?;
-        Ok(Some(Packet::new(data, self.clock.nanoseconds(sample.time), sample.key)))
+        Ok(Some(Packet::new(data, timestamp, sample.key).restarting(restart)))
     }
 
     /// Goes to the last key frame at or before `time`, or else the first one.
     pub fn seek(&mut self, time: i64) {
-        let keys = || self.samples.iter().enumerate().filter(|(_, s)| s.key);
-        let before = keys().filter(|(_, s)| self.clock.nanoseconds(s.time) <= time);
+        self.part = self.parts.iter().rposition(|p| p.clock.delay <= time).unwrap_or(0);
+        let Part { first, end, clock, .. } = self.parts[self.part];
+        let samples = self.samples.iter().enumerate().take(end).skip(first);
+        let keys = || samples.clone().filter(|(_, s)| s.key);
+        let before = keys().filter(|(_, s)| clock.nanoseconds(s.time) <= time);
         let found = before.max_by_key(|(_, s)| s.time).or_else(|| keys().next());
-        self.next = found.map_or(0, |(index, _)| index);
+        self.next = found.map_or(first, |(index, _)| index);
     }
 }

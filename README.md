@@ -51,6 +51,9 @@ For video players:
   go on with a key frame (`starts_key_frame`).
 - `Container` reads a file without decoding it. It also has the duration, and
   the rotation that phones store with their videos. There is no audio.
+- `Container::open_segment` takes a segment of a stream (HLS or DASH) and the
+  file with its start, `init.mp4` or similar. There is no network access and
+  no reading of playlists. Segments in MPEG-TS work like any other file.
 - To look right, some videos need more than their samples. `Frame::pixel_aspect`
   and `Frame::scan` tell about pixels that are not square and about interlaced
   video; `Container` has the same for files, and `mirrored`. The colours of
@@ -66,7 +69,7 @@ To try it on a file or a raw stream:
 
 | Area | Supported |
 | --- | --- |
-| Input | MP4, MOV (also fragmented), MKV and WebM files, raw H.265 streams (Annex B), single NAL units |
+| Input | MP4, MOV (also fragmented), MKV, WebM, MPEG-TS (`.ts`, `.m2ts`), AVI and FLV files, segments for streaming, raw H.265 streams (Annex B), single NAL units |
 | Profiles | Main, Main 10 and Main Still Picture: 8 and 10 bits, 4:2:0 |
 | Range extensions | 4:0:0, 4:2:0, 4:2:2 and 4:4:4 with 8 to 12 bits and all coding tools |
 | Metadata | colour description, HDR10 mastering display and light levels, HLG signalling, pixel aspect ratio, fields of interlaced video |
@@ -75,9 +78,7 @@ To try it on a file or a raw stream:
 | Start | at any key frame (IDR, BLA or CRA) or recovery point, or anywhere with `Options::start_anywhere` |
 
 Not supported: more than 12 bits per sample, screen content coding, encrypted
-files and zlib compression in MKV files. Of an MP4 edit list, only the start
-delay and a single part count. Of scalable streams and 3D-HEVC only the base
-layer is decoded.
+files. Of scalable streams and 3D-HEVC only the base layer is decoded.
 
 `Options::threads` lets several threads work, each on a different picture. The
 frames are the same, but come a few pictures later. On four cores of a 2.1 GHz

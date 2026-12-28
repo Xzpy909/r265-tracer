@@ -5,8 +5,19 @@ use r265_tracer::{Container, Decoder, Error, Frame, HashCheck, Options, Video};
 use std::io::Cursor;
 use std::path::Path;
 
-const FILES: [&str; 5] =
-    ["clip.mp4", "clip_fragmented.mp4", "clip_rotated.mov", "clip.mkv", "clip_live.mkv"];
+const FILES: [&str; 11] = [
+    "clip.mp4",
+    "clip_fragmented.mp4",
+    "clip_rotated.mov",
+    "clip.mkv",
+    "clip_live.mkv",
+    "clip_zlib.mkv",
+    "clip.ts",
+    "clip.m2ts",
+    "clip.avi",
+    "clip_lengths.avi",
+    "clip.flv",
+];
 /// Nanoseconds per frame.
 const STEP: i64 = 40_000_000;
 
@@ -93,7 +104,7 @@ fn dolby_vision_profile() {
 
 #[test]
 fn jumps_are_exact() {
-    let names = FILES.into_iter().chain(["clip_cut.mp4"]);
+    let names = FILES.into_iter().chain(["clip_cut.mp4", "clip_parts.mp4"]);
     for (name, threads) in names.flat_map(|name| [(name, 1), (name, 3)]) {
         let mut video = open_with(file(name), threads).unwrap();
         let all = frames(&mut video);
@@ -128,6 +139,63 @@ fn cut_pictures_are_not_shown() {
         hidden += !container.is_shown(packet.timestamp) as usize;
     }
     assert!(hidden > 0);
+}
+
+/// Two parts of the clip, the later one first and with one frame in common.
+#[test]
+fn parts_are_shown_one_after_the_other() {
+    let all = frames(&mut open(file("clip.mp4")).unwrap());
+    let mut video = open(file("clip_parts.mp4")).unwrap();
+    assert_eq!(video.container().duration(), Some(13 * STEP));
+    let shown = frames(&mut video);
+    let expected: Vec<_> = (7..12).chain(1..8).collect();
+    assert_eq!(shown.len(), expected.len());
+    for (i, (frame, original)) in shown.iter().zip(expected).enumerate() {
+        assert_eq!(time(frame), (i as i64 + 1) * STEP);
+        let same = all.iter().position(|f| f.planes == frame.planes);
+        assert_eq!(same, Some(original), "{i}");
+    }
+}
+
+#[test]
+fn segments() {
+    let segment = || Cursor::new(file("clip_segment.m4s"));
+    let error = Container::open(segment()).err().unwrap();
+    assert_eq!(error, Error::Unsupported("segment without the start of the video"));
+    let container = Container::open_segment(&file("clip_init.mp4"), segment()).unwrap();
+    let frames = frames(&mut Video::new(container, Options::default()).unwrap());
+    // It starts with a key frame that is shown after 8 others and a delay of 2.
+    assert_eq!((frames.len(), time(&frames[0])), (6, 10 * STEP));
+    assert!(frames.iter().all(|f| !f.damaged));
+}
+
+/// Recordings start and end anywhere, and parts can be missing.
+#[test]
+fn damaged_recordings() {
+    let original = file("clip.ts");
+    let start = original.len() / 188 / 3 * 188 + 100;
+    // Real ones repeat the tables.
+    let tables = &original[..3 * 188];
+    let mut data = [tables, tables, &original[start..]].concat();
+    data.drain(6000..6100);
+    let mut video = open(data).unwrap();
+    let frames = frames(&mut video);
+    assert!((8..18).contains(&frames.len()), "{}", frames.len());
+    // Up to 3 pictures that are shown before it need what is missing.
+    assert!(frames[0].key && (0..=3 * STEP).contains(&time(&frames[0])));
+    assert!(frames.iter().all(|f| f.damaged || f.hash == HashCheck::Match));
+}
+
+#[test]
+fn avi_without_an_index() {
+    let mut data = file("clip.avi");
+    let index = data.windows(4).rposition(|w| w == b"idx1").unwrap();
+    let expected = frames(&mut open(data.clone()).unwrap());
+    data.truncate(index);
+    let mut video = open(data).unwrap();
+    assert_eq!(frames(&mut video), expected);
+    video.seek(15 * STEP).unwrap();
+    assert_eq!(video.next_frame().unwrap().as_ref(), Some(&expected[15]));
 }
 
 #[test]
@@ -169,7 +237,9 @@ fn wrong_files_are_refused() {
 /// Files that end early play up to there.
 #[test]
 fn incomplete_files_play() {
-    for name in ["clip_fragmented.mp4", "clip.mkv", "clip_live.mkv"] {
+    let names =
+        ["clip_fragmented.mp4", "clip.mkv", "clip_live.mkv", "clip.ts", "clip.avi", "clip.flv"];
+    for name in names {
         let mut data = file(name);
         data.truncate(data.len() * 2 / 3);
         let mut video = open(data).unwrap();
@@ -229,7 +299,8 @@ fn damaged_files_do_not_panic() {
         }
     };
     std::thread::scope(|scope| {
-        let others = ["clip_cut.mp4", "clip_wide.mp4", "clip_wide.mkv", "clip_dolby.mkv"];
+        let others =
+            ["clip_parts.mp4", "clip_cut.mp4", "clip_wide.mp4", "clip_wide.mkv", "clip_dolby.mkv"];
         for name in FILES.into_iter().chain(others) {
             let run = &run;
             scope.spawn(move || run(name));

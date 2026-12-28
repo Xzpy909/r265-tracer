@@ -21,10 +21,13 @@
 //! ```
 //!
 //! The decoder takes NAL units in decoding order and returns pictures in
-//! output order. [`Video`] reads files: MP4, MOV, MKV and WebM.
+//! output order. [`Video`] reads files: MP4, MOV, MKV, WebM, MPEG-TS, AVI and
+//! FLV.
 
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
 
+mod annexb;
+mod avi;
 mod bits;
 mod cabac;
 mod container;
@@ -32,7 +35,9 @@ mod ctu;
 mod deblock;
 mod decoder;
 mod error;
+mod flv;
 mod hash;
+mod inflate;
 mod inter;
 mod intra;
 mod layers;
@@ -51,6 +56,7 @@ mod source;
 #[cfg(test)]
 mod stress;
 mod transform;
+mod ts;
 mod video;
 mod work;
 
