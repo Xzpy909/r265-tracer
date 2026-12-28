@@ -98,6 +98,16 @@ impl Precision {
         Precision { coefficient_bits, shift: (20 - bit_depth).max(min) }
     }
 
+    /// Whether coefficients and residuals fit into 16 bits.
+    fn is_narrow(self) -> bool {
+        self.coefficient_bits <= 15 && self.shift >= 8
+    }
+
+    /// Whether sums may need more than 32 bits.
+    fn is_wide(self) -> bool {
+        self.coefficient_bits > 18
+    }
+
     pub fn clamp(self, v: i64) -> i32 {
         v.clamp(-1 << self.coefficient_bits, (1 << self.coefficient_bits) - 1) as i32
     }
@@ -146,15 +156,51 @@ pub(crate) fn inverse_dct(
         coeffs[..1 << (2 * log2_size)].fill((first * 64 + (1 << (shift - 1))) >> shift);
         return;
     }
-    if precision.coefficient_bits <= 15
-        && simd::inverse_dct(coeffs, log2_size, precision.shift, columns, rows)
+    if precision.is_narrow() && simd::inverse_dct(coeffs, log2_size, precision.shift, columns, rows)
     {
         return;
     }
     safe_dct(coeffs, log2_size, precision, columns, rows);
 }
 
+/// Like `inverse_2d` for coefficients with so many bits that sums of 32 bits
+/// overflow. `matrix(k, n)` is the factor of coefficient `k` for sample `n`.
+fn wide_2d(
+    coeffs: &mut [i32],
+    size: usize,
+    precision: Precision,
+    columns: usize,
+    rows: usize,
+    matrix: impl Fn(usize, usize) -> i64,
+) {
+    let mut input = [0i64; 32];
+    for x in 0..columns {
+        for (y, d) in input[..rows].iter_mut().enumerate() {
+            *d = coeffs[y * size + x] as i64;
+        }
+        for y in 0..size {
+            let sum: i64 = input[..rows].iter().enumerate().map(|(k, v)| v * matrix(k, y)).sum();
+            coeffs[y * size + x] = precision.clamp((sum + 64) >> 7);
+        }
+    }
+    let shift = precision.shift;
+    for row in coeffs[..size * size].chunks_exact_mut(size) {
+        for (d, &v) in input[..columns].iter_mut().zip(&*row) {
+            *d = v as i64;
+        }
+        for (x, d) in row.iter_mut().enumerate() {
+            let sum: i64 = input[..columns].iter().enumerate().map(|(k, v)| v * matrix(k, x)).sum();
+            *d = ((sum + (1 << (shift - 1))) >> shift) as i32;
+        }
+    }
+}
+
 fn safe_dct(coeffs: &mut [i32], log2_size: u32, precision: Precision, columns: usize, rows: usize) {
+    if precision.is_wide() {
+        let size = 1 << log2_size;
+        let matrix = |k: usize, n: usize| DCT[k * 32 / size][n] as i64;
+        return wide_2d(coeffs, size, precision, columns, rows, matrix);
+    }
     match log2_size {
         2 => inverse_2d::<4>(coeffs, precision, columns, rows, idct),
         3 => inverse_2d::<8>(coeffs, precision, columns, rows, idct),
@@ -165,12 +211,15 @@ fn safe_dct(coeffs: &mut [i32], log2_size: u32, precision: Precision, columns: u
 
 /// The 4x4 sine transform used for intra luma blocks.
 pub(crate) fn inverse_dst(coeffs: &mut [i32], precision: Precision) {
-    if precision.coefficient_bits > 15 || !simd::inverse_dst(coeffs, precision.shift) {
+    if !precision.is_narrow() || !simd::inverse_dst(coeffs, precision.shift) {
         safe_dst(coeffs, precision);
     }
 }
 
 fn safe_dst(coeffs: &mut [i32], precision: Precision) {
+    if precision.is_wide() {
+        return wide_2d(coeffs, 4, precision, 4, 4, |k, n| DST[k][n] as i64);
+    }
     inverse_2d::<4>(coeffs, precision, 4, 4, |s, _| idst(s));
 }
 
@@ -179,6 +228,12 @@ pub(crate) fn transform_skip(coeffs: &mut [i32], log2_size: u32, precision: Prec
     let Precision { shift, coefficient_bits } = precision;
     let extended = coefficient_bits > 15;
     let up = log2_size + if extended { 5.min(shift - 2) } else { 5 };
+    if precision.is_wide() {
+        for c in coeffs {
+            *c = ((((*c as i64) << up) + (1 << (shift - 1))) >> shift) as i32;
+        }
+        return;
+    }
     for c in coeffs {
         *c = ((*c << up) + (1 << (shift - 1))) >> shift;
     }

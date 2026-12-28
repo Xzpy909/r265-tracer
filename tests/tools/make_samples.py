@@ -5,7 +5,7 @@ Usage: make_samples.py <directory with stress streams> <directory with HM>
 
 Needs ffmpeg with libx265, libde265-dec265, MP4Box (GPAC), mkvmerge and the programs
 TAppEncoderStatic and TAppDecoderStatic of HM, the reference software (ITU-T
-H.265.2), as well as TAppEncoderStatic of HTM, built with HEVC_EXT=1, and of
+H.265.2), built with RExt__HIGH_BIT_DEPTH_SUPPORT 1, as well as TAppEncoderStatic of HTM, built with HEVC_EXT=1, and of
 SHM. FFmpeg must be recent enough for the alpha channel in H.265 (FFmpeg 9 is).
 The pictures are synthetic (ffmpeg's test sources). Expected results come from other decoders, never from
 r265-tracer: checksums.txt holds the number of frames and the FNV-1a hash of
@@ -14,7 +14,8 @@ MD5 hash of each picture from the encoder.
 
 `stressN` streams come from the generator in src/stress.rs. Only streams on
 which FFmpeg and libde265 agree are taken: STRESS_SEEDS 0..800 and
-100000..100600.
+100000..100600. Neither of them decodes more than 12 bits per sample, so for
+200000..200100 the results come from HM.
 """
 
 import math
@@ -27,6 +28,9 @@ MAX_SIZE = 12000
 MAX_STRESS = 32
 # Seeds from here on use the range extensions, see src/stress.rs.
 FIRST_EXTENDED = 100_000
+# And from here on more than 12 bits per sample.
+FIRST_DEEP = 200_000
+MAX_DEEP = 6
 MOTION = "testsrc2=s=192x128:r=25"
 ZOOM = "mandelbrot=s=192x128:r=25:start_scale=0.4:end_scale=0.1"
 
@@ -147,6 +151,25 @@ def write_cross_depth(hm):
         "--SEIDecodedPictureHash=1")  # fmt: skip
     run(hm / "bin/TAppDecoderStatic", "-b", path, "-o", output, "-d", "0")
     return output.read_bytes()
+
+
+def take_deep(streams, hm):
+    """Copies some streams with more than 12 bits per sample. Returns their
+    lines for checksums.txt.
+    """
+    output = pathlib.Path("/tmp/out.yuv")
+    lines = []
+    for path in sorted(streams.glob("stress2?????.hevc")):
+        if len(lines) == MAX_DEEP:
+            break
+        # HM refuses some valid streams, such as those with small blocks.
+        result = subprocess.run([hm / "bin/TAppDecoderStatic", "-b", path, "-o", output, "-d", "0"],
+                                capture_output=True)  # fmt: skip
+        count = result.stdout.count(b"POC ")
+        if result.returncode == 0 and path.stat().st_size <= MAX_SIZE and count >= 3:
+            (DATA / path.name).write_bytes(path.read_bytes())
+            lines.append(f"{path.stem} {count} {fnv(output.read_bytes()):016x}\n")
+    return lines
 
 
 def write_alpha():
@@ -405,10 +428,13 @@ def main():
         path.write_bytes(encode(*arguments))
         add(path, check=False)
 
+    lines += take_deep(pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]))
     taken = [0, 0]
     streams = pathlib.Path(sys.argv[1]).glob("stress*.hevc")
     for path in sorted(streams, key=lambda p: int(p.stem[6:])):
         seed = int(path.stem[6:])
+        if seed >= FIRST_DEEP:
+            break
         extended = seed >= FIRST_EXTENDED
         # Every fourth of the extended ones uses tools that both decoders ignore.
         if taken[extended] == MAX_STRESS or extended and seed % 4 == 0:

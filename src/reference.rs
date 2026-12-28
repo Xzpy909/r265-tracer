@@ -314,8 +314,13 @@ impl RefPicture {
     /// Whether pictures with this SPS can refer to this one.
     pub fn matches(&self, sps: &Sps) -> bool {
         let own = &*self.sps;
-        (own.width, own.height, own.chroma, own.bit_depth_luma, own.bit_depth_chroma)
-            == (sps.width, sps.height, sps.chroma, sps.bit_depth_luma, sps.bit_depth_chroma)
+        let depths = |sps: &Sps| {
+            // Without colours, the bit depth for them has no meaning.
+            let chroma = (sps.chroma.planes() > 1).then_some(sps.bit_depth_chroma);
+            (sps.bit_depth_luma, chroma)
+        };
+        (own.width, own.height, own.chroma, depths(own))
+            == (sps.width, sps.height, sps.chroma, depths(sps))
     }
 
     /// Copies the visible part. Waits for the end of the picture. Pictures of

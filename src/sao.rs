@@ -84,7 +84,7 @@ fn filter_ctb(
     out: &mut [u16],
 ) {
     let bit_depth = sps.bit_depth(c);
-    let max = (1i16 << bit_depth) - 1;
+    let max = ((1u32 << bit_depth) - 1) as u16;
     let source = &pic.planes[c].data[..];
     let stride = pic.planes[c].width;
     let &Area { x: x0, y: y0, width, height } = area;
@@ -96,7 +96,7 @@ fn filter_ctb(
             for row in rows {
                 for d in row {
                     let band = (*d >> (bit_depth - 5)).wrapping_sub(position as u16) & 31;
-                    *d = (*d as i16 + choose(sao.offsets, band)).clamp(0, max) as u16;
+                    *d = add(*d, choose(sao.offsets, band), max);
                 }
             }
         }
@@ -169,6 +169,14 @@ fn choose(offsets: [i16; 4], index: u16) -> i16 {
     offset
 }
 
+/// Adds an offset to a sample. With the middle of the range as zero, any
+/// sample fits into a signed number, and only the upper limit remains to do.
+#[inline(always)]
+fn add(sample: u16, offset: i16, max: u16) -> u16 {
+    let signed = |v: u16| (v ^ 0x8000) as i16;
+    signed(sample).saturating_add(offset).min(signed(max)) as u16 ^ 0x8000
+}
+
 /// Filters samples from `start` on by comparing each with those `step` before
 /// and after it.
 fn edge_row(
@@ -177,18 +185,18 @@ fn edge_row(
     start: usize,
     step: usize,
     offsets: [i16; 4],
-    max: i16,
+    max: u16,
 ) {
     let width = row.len();
     let before = &source[start - step..][..width];
     let after = &source[start + step..][..width];
     for ((d, &a), &b) in row.iter_mut().zip(before).zip(after) {
-        let v = *d as i16;
-        let sign = |other: u16| (v > other as i16) as i16 - (v < other as i16) as i16;
+        let v = *d;
+        let sign = |other: u16| (v > other) as i16 - (v < other) as i16;
         // Sums of -2, -1, 1 and 2 have offsets.
         let sum = sign(a) + sign(b);
         let index = if sum > 0 { sum + 1 } else { sum + 2 };
         let offset = if sum == 0 { 0 } else { choose(offsets, index as u16) };
-        *d = (v + offset).clamp(0, max) as u16;
+        *d = add(v, offset, max);
     }
 }
