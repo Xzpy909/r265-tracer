@@ -16,7 +16,7 @@ pub(crate) struct PictureHash([Hash; 3]);
 
 /// Looks for a hash in the unescaped payload of an SEI NAL unit.
 pub(crate) fn parse_sei(data: &[u8], planes: usize) -> Result<Option<PictureHash>> {
-    let Some(mut r) = sei::find(data, 132)? else { return Ok(None) };
+    let Some(mut r) = sei::find(data, 132) else { return Ok(None) };
     let method = r.bits(8)?;
     let mut hashes = [Hash::Checksum(0); 3];
     for hash in &mut hashes[..planes] {

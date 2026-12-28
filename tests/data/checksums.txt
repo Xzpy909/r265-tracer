@@ -1,5 +1,7 @@
 amp_rect 8 2115e2af1e17f98a
 b_frames 14 053529ccaaddd921
+cross_depth 3 1c908e57f7460609
+fields 6 5fe5651296c3eaf0
 hdr 6 8da0f29af1726b6f
 lossless 3 39c0644a6a57430b
 low_delay_p 8 f0ae88d782129c5c

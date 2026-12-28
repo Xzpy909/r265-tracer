@@ -58,6 +58,30 @@ fn all_kinds_of_files_hold_the_same_frames() {
 }
 
 #[test]
+fn orientation_and_pixel_aspect() {
+    for name in ["clip_wide.mp4", "clip_wide.mkv"] {
+        let video = open(file(name)).unwrap();
+        let container = video.container();
+        assert_eq!((container.rotation(), container.mirrored()), (90, true), "{name}");
+        assert_eq!(container.pixel_aspect(), Some((4, 3)), "{name}");
+        assert_eq!(container.dolby_vision(), None);
+    }
+    let video = open(file("clip_rotated.mov")).unwrap();
+    assert!(!video.container().mirrored());
+}
+
+#[test]
+fn dolby_vision_profile() {
+    for name in ["clip_dolby.mp4", "clip_dolby.mkv"] {
+        let mut video = open(file(name)).unwrap();
+        let kind = video.container().dolby_vision().unwrap();
+        assert_eq!((kind.profile, kind.compatibility), (8, 1), "{name}");
+        assert_eq!((kind.level, kind.enhancement_layer), (1, false), "{name}");
+        assert_eq!(frames(&mut video).len(), 24, "{name}");
+    }
+}
+
+#[test]
 fn jumps_are_exact() {
     let names = FILES.into_iter().chain(["clip_cut.mp4"]);
     for (name, threads) in names.flat_map(|name| [(name, 1), (name, 3)]) {
@@ -195,7 +219,8 @@ fn damaged_files_do_not_panic() {
         }
     };
     std::thread::scope(|scope| {
-        for name in FILES.into_iter().chain(["clip_cut.mp4"]) {
+        let others = ["clip_cut.mp4", "clip_wide.mp4", "clip_wide.mkv", "clip_dolby.mkv"];
+        for name in FILES.into_iter().chain(others) {
             let run = &run;
             scope.spawn(move || run(name));
         }

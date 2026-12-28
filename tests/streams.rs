@@ -2,7 +2,9 @@
 //! damaged streams to the decoder. See `tools/make_samples.py` for the origin
 //! of the files.
 
-use r265_tracer::{split_annex_b, starts_key_frame, Decoder, Frame, HashCheck, Hdr, Options};
+use r265_tracer::{
+    split_annex_b, starts_key_frame, Decoder, Error, Frame, HashCheck, Hdr, Options, Scan,
+};
 use std::path::Path;
 
 fn streams() -> Vec<(String, Vec<u8>)> {
@@ -330,6 +332,92 @@ fn hdr_metadata() {
     let mut expected = Hdr::default();
     expected.preferred_transfer = Some(18);
     assert!(frames[3..].iter().all(|f| f.hdr == expected));
+}
+
+#[test]
+fn fields_and_pixel_aspect() {
+    let frames = decode(split_annex_b(&stream("fields")), &Options::default());
+    assert_eq!(frames.len(), 6);
+    for (i, frame) in frames.iter().enumerate() {
+        assert_eq!(frame.scan, [Scan::BottomField, Scan::TopField][i % 2]);
+        assert_eq!(frame.pixel_aspect, Some((4, 3)));
+    }
+    let frames = decode(split_annex_b(&stream("main10")), &Options::default());
+    assert!(frames.iter().all(|f| f.scan == Scan::Frame && f.pixel_aspect != Some((4, 3))));
+}
+
+/// Metadata for single pictures must stay with their picture, although the
+/// order of output is different.
+#[test]
+fn metadata_of_single_pictures() {
+    let stream = stream("b_frames");
+    let mut nals: Vec<Vec<u8>> = Vec::new();
+    let mut number = 0;
+    let mut count = 0;
+    for nal in split_annex_b(&stream) {
+        if nal_type(nal) >= 32 {
+            nals.push(nal.to_vec());
+            continue;
+        }
+        // Every other picture gets captions, in two groups, and HDR10+.
+        if number % 2 == 0 {
+            let captions = [0xb5, 0, 0x31, b'G', b'A', b'9', b'4', 3, 0xc2, 0xff];
+            let captions = [&captions[..], &[0xfc, number, 1, 0xfd, number, 2, 0xff]].concat();
+            let hdr = [0xb5, 0, 0x3c, 0, 1, 4, 1, number];
+            let other = [0x26, 0, 0x3c, 0, 1, 4, 1, 0xee];
+            let mut sei = vec![39 << 1, 1];
+            for message in [&captions[..], &hdr, &other] {
+                sei.extend([4, message.len() as u8]);
+                sei.extend(message);
+            }
+            sei.push(0x80);
+            nals.push(sei);
+        }
+        nals.push(nal.to_vec());
+        if number % 3 == 0 {
+            nals.push(vec![62 << 1, 1, 25, number]);
+        }
+        number += 1;
+    }
+    let mut run = |threads| {
+        let mut decoder = Decoder::new(with_threads(&Options::default(), threads));
+        let mut index = 0;
+        for nal in &nals {
+            if nal_type(nal) == 39 || nal_type(nal) < 32 {
+                decoder.set_timestamp(Some(index));
+            }
+            decoder.push_nal(nal).unwrap();
+            index += (nal_type(nal) < 32) as i64;
+        }
+        decoder.flush();
+        while let Some(frame) = decoder.next_frame() {
+            let n = frame.timestamp.unwrap() as u8;
+            let even = n % 2 == 0;
+            let captions = if even { vec![0xfc, n, 1, 0xfd, n, 2] } else { vec![] };
+            assert_eq!(frame.captions, captions);
+            assert_eq!(frame.hdr10_plus, even.then(|| vec![0xb5, 0, 0x3c, 0, 1, 4, 1, n]));
+            assert_eq!(frame.dolby_vision, (n % 3 == 0).then(|| vec![62 << 1, 1, 25, n]));
+            count += 1;
+        }
+    };
+    run(1);
+    run(3);
+    assert_eq!(count, 2 * number as usize);
+}
+
+#[test]
+fn missing_base_layer_is_reported() {
+    let mut decoder = Decoder::new(Options::default());
+    let slice = [1 << 1, 1 << 3 | 1, 0x80];
+    // The stream has a base layer; the others are left out.
+    decoder.push_nal(&[32 << 1, 1, 0x0c, 0x01]).unwrap();
+    assert_eq!(decoder.push_nal(&slice), Ok(()));
+    // It comes separately, or is not available.
+    for flags in [0x04, 0x08] {
+        decoder.push_nal(&[32 << 1, 1, flags, 0x01]).unwrap();
+        let error = Error::Unsupported("stream without a base layer");
+        assert_eq!(decoder.push_nal(&slice), Err(error));
+    }
 }
 
 #[test]

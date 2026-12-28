@@ -5,9 +5,10 @@ use crate::bits;
 use crate::error::{Error, Result};
 use crate::params::{CtbLayout, Pps, Sps};
 use crate::reference::RefPicture;
+use crate::sei::{self, PictureInfo};
 use crate::slice::{self, RefInfo, SliceHeader, SliceType};
 use crate::work::{Condition, Pool, RefLists, Slice, Work};
-use crate::{hash, sei, Frame, Hdr, Options};
+use crate::{hash, Frame, Hdr, Options};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -103,6 +104,9 @@ pub struct Decoder {
     options: Options,
     sps: BTreeMap<u32, Arc<Sps>>,
     pps: BTreeMap<u32, Arc<Pps>>,
+    /// Whether the VPS says that the stream has a base layer. If not, that is
+    /// missing on purpose, or it is H.264 video that comes separately.
+    base_layer: bool,
     current: Option<Current>,
     stored: Vec<Stored>,
     ready: VecDeque<Arc<RefPicture>>,
@@ -131,6 +135,7 @@ pub struct Decoder {
     /// HDR metadata in use and those that came since the last picture.
     hdr: Hdr,
     next_hdr: Hdr,
+    next_info: PictureInfo,
     /// POC of the last picture that others can count from (prevTid0Pic).
     previous_poc: i32,
 }
@@ -145,6 +150,7 @@ impl Decoder {
             options,
             sps: BTreeMap::new(),
             pps: BTreeMap::new(),
+            base_layer: true,
             current: None,
             stored: Vec::new(),
             ready: VecDeque::new(),
@@ -161,6 +167,7 @@ impl Decoder {
             timestamp: None,
             hdr: Hdr::default(),
             next_hdr: Hdr::default(),
+            next_info: PictureInfo::default(),
             previous_poc: 0,
         }
     }
@@ -180,6 +187,9 @@ impl Decoder {
             return Err(Error::Invalid("NAL unit header"));
         }
         if layer != 0 {
+            if nal_type < 32 && !self.base_layer {
+                return Err(Error::Unsupported("stream without a base layer"));
+            }
             return Ok(());
         }
         match nal_type {
@@ -192,6 +202,8 @@ impl Decoder {
             32..=39 => {
                 self.finish_picture();
                 match nal_type {
+                    // vps_base_layer_internal_flag, vps_base_layer_available_flag
+                    32 => self.base_layer = payload.first().map_or(true, |b| b & 0x0c == 0x0c),
                     33 => {
                         let data = bits::unescape(payload);
                         let sps = Sps::parse(&data).map_err(|error| {
@@ -216,6 +228,7 @@ impl Decoder {
                     36 | 37 => self.end_sequence(),
                     39 => {
                         let data = bits::unescape(payload);
+                        self.next_info.update(&data);
                         if let Some(distance) = sei::recovery_point(&data)? {
                             self.recovery_distance = Some(distance);
                         }
@@ -226,6 +239,13 @@ impl Decoder {
                 Ok(())
             }
             40 => self.suffix_sei(&bits::unescape(payload)),
+            // Unspecified by H.265 and used by Dolby Vision for its metadata.
+            62 => {
+                if let Some(current) = &self.current {
+                    let _ = current.picture.dolby_vision.set(nal.to_vec());
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -295,6 +315,7 @@ impl Decoder {
         self.last_started = None;
         self.recovery_distance = None;
         self.next_hdr = Hdr::default();
+        self.next_info = PictureInfo::default();
         self.recovery_points.clear();
     }
 
@@ -388,6 +409,7 @@ impl Decoder {
         sps: Arc<Sps>,
         pps: Arc<Pps>,
     ) -> Result<bool> {
+        let info = std::mem::take(&mut self.next_info);
         let key = (BLA_W_LP..=CRA).contains(&nal_type);
         let idr = nal_type == IDR_W_RADL || nal_type == IDR_N_LP;
         let restarts = self.sequence_start || key && nal_type != CRA;
@@ -445,6 +467,7 @@ impl Decoder {
         picture.timestamp = self.timestamp;
         picture.key = key;
         picture.hdr = self.hdr;
+        picture.info = info;
         if restarts {
             for stored in &mut self.stored {
                 stored.marking = Marking::Unused;

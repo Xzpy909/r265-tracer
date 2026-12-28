@@ -51,6 +51,10 @@ For video players:
   go on with a key frame (`starts_key_frame`).
 - `Container` reads a file without decoding it. It also has the duration, and
   the rotation that phones store with their videos. There is no audio.
+- To look right, some videos need more than their samples. `Frame::pixel_aspect`
+  and `Frame::scan` tell about pixels that are not square and about interlaced
+  video; `Container` has the same for files, and `mirrored`. The colours of
+  Dolby Vision profile 5 are not YCbCr: see `Container::dolby_vision`.
 
 To try it on a file or a raw stream:
 
@@ -63,7 +67,8 @@ To try it on a file or a raw stream:
 | Input | MP4, MOV (also fragmented), MKV and WebM files, raw H.265 streams (Annex B), single NAL units |
 | Profiles | Main, Main 10 and Main Still Picture: 8 and 10 bits, 4:2:0 |
 | Range extensions | 4:0:0, 4:2:0, 4:2:2 and 4:4:4 with 8 to 12 bits and all coding tools |
-| Metadata | colour description, HDR10 mastering display and light levels, HLG signalling |
+| Metadata | colour description, HDR10 mastering display and light levels, HLG signalling, pixel aspect ratio, fields of interlaced video |
+| Passed on as they are | HDR10+ and Dolby Vision metadata, closed captions |
 | Start | at any key frame (IDR, BLA or CRA) or recovery point, or anywhere with `Options::start_anywhere` |
 
 Not supported: more than 12 bits per sample, screen content coding, encrypted
@@ -90,7 +95,10 @@ cargo test --release damaged` runs more of the latter. The same goes for files.
 
 `python3 tests/tools/conformance.py <directory>` downloads 178 of the public
 conformance streams, 32 of them for the range extensions, and compares every
-frame. All of them match.
+frame. All of them match. The official streams of
+[ITU-T](https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance/)
+match too, except for those with 16 bits per sample and for screen content.
+Of scalable and multiview streams that is only the base layer.
 
 Encoders use only part of H.265, so `src/stress.rs` also generates random
 streams. `tests/tools/make_samples.py` documents how the files in `tests/data`
