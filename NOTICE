@@ -1,0 +1,31 @@
+r265-tracer
+Copyright 2026 xzpy
+
+https://github.com/Xzpy909/r265-tracer
+Licensed under either of the Apache License 2.0 (LICENSE-APACHE) or the MIT
+license (LICENSE-MIT) at your option.
+
+Parsing, intra prediction, transforms and loop filters started as a copy of
+heic-tracer (https://github.com/Xzpy909/heic-tracer), which has the same
+licenses.
+
+This project contains no source code of other decoders and has no
+dependencies. Outside sources that it relies on:
+
+- ITU-T H.265 (HEVC), the standard that it implements.
+- The reference software for 3D-HEVC (HTM, part of ITU-T H.265.2). It was read
+  to find out where the official streams differ from the text of the standard.
+
+The files in tests/data come from this project's own generator or were encoded
+from synthetic pictures. They were made and checked with these programs, none
+of which is included:
+
+- FFmpeg (https://ffmpeg.org) with its test pictures
+- x265 (https://www.x265.org)
+- libde265 (https://github.com/strukturag/libde265)
+- the reference software HM, HTM and SHM (ITU-T H.265.2)
+- GPAC (https://gpac.io)
+- MKVToolNix (https://mkvtoolnix.download)
+
+The public conformance streams for HEVC, which the decoder is also checked
+with, are not included either.
