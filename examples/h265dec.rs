@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 take(&frame, &mut summary, &mut output)?;
             }
         }
-        Err(r265_tracer::Error::Unsupported("file format")) => {
+        Err(r265_tracer::Error::UnknownFormat) => {
             errors = decode_raw(&std::fs::read(input)?, options, &mut summary, &mut output)?;
         }
         Err(error) => return Err(error.into()),
